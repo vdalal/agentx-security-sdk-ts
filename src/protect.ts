@@ -30,6 +30,7 @@ import {
 import { noteBlock, noteGateway, noteHold, noteWrapped, recordCall, refusePlainFunction, warnIfNotWrapped, type WatchableTool, type WatchOptions } from "./wrap";
 import { appendUnconfirmed } from "./ledger";
 import { AUDIT_COMMAND, HOLDS_COMMAND } from "./report";
+import { noteToolChange } from "./toolChanges";
 import { honouredTargets, pyList, scrubResult, unhonouredTargets } from "./scrub";
 
 export interface ProtectOptions extends WatchOptions {
@@ -586,6 +587,13 @@ async function onHold(c: CallContext, body: Record<string, any>): Promise<unknow
         notApproved();
         return pyJson({ error: "AgentX Human Escalation Dismissed", instruction: "This held action was dismissed without being approved. Treat it as not approved: find an alternative path or fail the task." });
       }
+      // REPLACED, as the Python SDK: the same payment was sent again while this one waited, and the
+      // gateway moved the hold to the newer call, so one approval pays once.
+      if (status === "REPLACED") {
+        out("\n🔁 [AgentX SDK] The held call was replaced by a later retry of the same payment, which waits for a person instead. This call did not run.");
+        notApproved();
+        return pyJson({ error: "AgentX Held Call Replaced", instruction: "The same payment was sent again while this call was held, and that later call now carries it and waits for a person. This call did not run: treat it as not run, and do not send it again." });
+      }
       continue;
     }
     if (got.code === 401) {
@@ -801,6 +809,8 @@ export function agentxProtect<T extends WatchableTool>(tool: T, opts: ProtectOpt
     throw new TypeError(`verify on '${name}' cannot work: it is a generator, so nothing has happened yet when the call returns.`);
   }
   noteWrapped(name);
+  // A tool a team rule names, changed since this project last ran it, says so once (toolChanges.ts).
+  noteToolChange(name, original);
   const description = typeof tool.description === "string" ? tool.description : undefined;
   const execute = async function (this: unknown, ...callArgs: any[]) {
     const self = this;

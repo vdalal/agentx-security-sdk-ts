@@ -19,6 +19,7 @@ import { readNovelty, advanceMark, sessionNoveltyLine, noveltyPath } from "./nov
 import * as pulse from "./pulse";
 import { resolveApiKey, resolvePosture } from "./gateway";
 import { AUDIT_COMMAND, plural } from "./report";
+import { noteToolChange } from "./toolChanges";
 
 /**
  * Any object with an `execute` function: a Vercel AI SDK `tool()`, or your own. A LangChain.js
@@ -446,6 +447,8 @@ export function agentxWatch<T extends WatchableTool>(tool: T, opts: WatchOptions
   const original = tool.execute;
   const name = opts.name ?? (typeof tool.name === "string" && tool.name ? tool.name : "(unnamed)");
   noteWrapped(name);
+  // A tool a team rule names, changed since this project last ran it, says so once (toolChanges.ts).
+  noteToolChange(name, original);
   const description = typeof tool.description === "string" ? tool.description : undefined;
   const execute = function (this: unknown, ...callArgs: any[]) {
     try {

@@ -98,6 +98,14 @@ export async function holds(args: string[], io: Io): Promise<number> {
       const rows = incidentsOf(await commandRequest(cfg, "GET", "/v1/incidents"));
       if (rows) {
         const row = rows.find((r) => r.receipt_id === receipt);
+        if (row && row.status === "REPLACED") {
+          // A later retry of the same payment holds it now (gateway 2026.11.14), as in Python.
+          io.out(`\n❌ This held call (receipt ${shown}) was replaced by a later retry of the same payment, so nothing was sent.`);
+          io.out("   Answer the newer held call for that payment instead: it is the one that pays if approved.");
+          io.out(`   ▶ ${HOLDS_COMMAND}   (lists the calls waiting)`);
+          io.out(RULE);
+          return 1;
+        }
         if (row && row.status !== "ESCALATED" && row.status !== "EXPIRED") {
           io.out(`\n❌ ${shown} is not waiting for an answer (its record says ${sanitizeDetail(String(row.status)).slice(0, 20)}), so nothing was sent.`);
           io.out(`   ▶ ${HOLDS_COMMAND}   (lists the calls that are)`);

@@ -204,14 +204,38 @@ What each answer does, which is what the Python SDK does:
   your code the policy, the receipt, the challenge and the safer way as fields.
 - **Held for a person:** the call waits, asking every 3 seconds, up to
   `AGENTX_HITL_TIMEOUT_SECONDS` (default 600). Approved, the tool runs. Denied, dismissed or
-  not decided in time, it does not run and the model is told why. Answer it from your terminal
-  (below).
+  not decided in time, it does not run and the model is told why. Replaced by a later retry of
+  the same payment (below), it stops waiting, does not run, and the model is told the later call
+  carries the payment. Answer it from your terminal (below).
 - **A runaway loop:** with blocking on, `AgentXCircuitBreakerTripped` is thrown and the call is
   recorded as `halted`; while watching, the call runs and a line says it would have been halted.
 - **The gateway cannot answer** (down, slow, an error): `AGENTX_FAIL_MODE=open`, the default,
   runs the tool and says on stderr that it ran with no checks. `AGENTX_FAIL_MODE=closed` refuses
   it. This package has no checks of its own to fall back on.
 - **A bad key or address:** the tool does not run, and the result says what to fix.
+- **A payment:** a call with an argument named `amount`, or ending in `_amount` (not a `min_`,
+  `max_`, `lower_` or `upper_` bound; nested objects too), and something that says it is money: a
+  currency argument beside it, a value marked as money such as `"$250"`, or a tool name that moves
+  money, such as refund, pay or transfer. A call whose text says it moves money, such as "transfer
+  $50 to the vendor", counts too, and a team money rule names its own argument. The gateway
+  holds one at or above the money limit for a person: $10 by default, or your money rule's number,
+  higher or lower, unless a limit set on your own gateway is lower.
+  To set that number for a tool, add a money rule on the website (agentx-core.com/app, Rules tab)
+  or with the Python package's CLI: `agentx rule add --tool issue_refund --argument amount
+  --currency USD --hold-at 250`, then `agentx rule push`.
+- **A payment under the money limit** can wait for a person too: when payments to the same
+  recipient in the last 24 hours reach the limit; when the same call, with the same arguments,
+  comes twice within 10 minutes, such as a retry after a timeout; or when an argument named
+  order_id, invoice_id, payment_id, charge_id or transaction_id (orderId counts too) has the same
+  value as in another call to the same tool in the last 24 hours, whatever else changed, such as a
+  refund for order 4417 retried the next morning. A retry of the same payment (the same id and
+  amount, or the same call within 10 minutes) while it waits for a person takes its place, so one
+  approval pays once; the earlier call never runs. When a payment a person denied comes again (the same id
+  within 24 hours, or the same call within 10 minutes), the held call says so, in the holds list
+  and on agentx-core.com/app.
+- **A tool a team rule names changes:** the SDK says so once on stderr, so you can check the rule
+  still fits. It reads `.agentx/team-rules.json` in your project, so a rule kept only on the
+  gateway is not seen.
 
 **A retry can say which block it answers.** Put the block's receipt in the retry's arguments as
 `receipt_id`, as a Python caller passes `receipt_id=`. It is taken out before the tool runs, so
