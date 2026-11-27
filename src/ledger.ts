@@ -13,6 +13,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import type { TargetClass } from "./shape";
+import type { HeldCredential, KeyUse } from "./credentials";
 
 export const LEDGER_FILE = ".agentx-calls.jsonl";
 export const RETENTION_DAYS = 30;
@@ -77,7 +78,29 @@ export interface UnconfirmedRow {
   reason: string;
 }
 
-type Row = CallRow | TrimRow | RosterRow | UnconfirmedRow;
+/**
+ * The keys an agent held, described without the key (credentials.ts), written once per process
+ * per agent, never per call, and only into a ledger that exists. A reader keeps the newest per
+ * agent.
+ */
+export interface HeldRow {
+  k: "held";
+  ts: number;
+  agent: string;
+  environment?: string;
+  keys: HeldCredential[];
+}
+
+/** The held keys one tool's own code links it to, once per process per agent and tool. */
+export interface LinksRow {
+  k: "links";
+  ts: number;
+  agent: string;
+  tool: string;
+  uses: KeyUse[];
+}
+
+type Row = CallRow | TrimRow | RosterRow | UnconfirmedRow | HeldRow | LinksRow;
 
 /** Where the ledger lives. `AGENTX_TS_LEDGER_PATH` moves it (tests, and a shared folder). */
 export function ledgerPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -94,6 +117,17 @@ export function appendCall(row: CallRow, file: string = ledgerPath()): { created
 /** Append one unconfirmed call. Throws what the write throws; the caller swallows it. */
 export function appendUnconfirmed(row: UnconfirmedRow, file: string = ledgerPath()): void {
   fs.appendFileSync(file, JSON.stringify(row) + "\n", "utf8");
+}
+
+/** Write a held-keys or links row. Never creates the file, never throws: keys alone are no record. */
+export function appendKeys(row: HeldRow | LinksRow, file: string = ledgerPath()): boolean {
+  try {
+    if (!fs.existsSync(file)) return false;
+    fs.appendFileSync(file, JSON.stringify(row) + "\n", "utf8");
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Write this run's roster. Never creates the file: a roster with no calls is not a record of a run. */
@@ -119,6 +153,10 @@ export interface LedgerRead {
   roster: string[];
   /** Calls that ran and whose `verify` did not confirm them, oldest first. Never counted in `rows`. */
   unconfirmed: UnconfirmedRow[];
+  /** The newest held-keys row per agent. */
+  held: HeldRow[];
+  /** The newest links row per agent and tool. */
+  links: LinksRow[];
   coversAll: boolean;
   /** Epoch ms of the oldest kept row, or null. */
   windowStart: number | null;
@@ -127,10 +165,12 @@ export interface LedgerRead {
   cleanEnd: boolean;
 }
 
-function parseLines(text: string): { rows: CallRow[]; dropped: number; rosters: RosterRow[]; unconfirmed: UnconfirmedRow[] } {
+function parseLines(text: string): { rows: CallRow[]; dropped: number; rosters: RosterRow[]; unconfirmed: UnconfirmedRow[]; held: HeldRow[]; links: LinksRow[] } {
   const rows: CallRow[] = [];
   const rosters: RosterRow[] = [];
   const unconfirmed: UnconfirmedRow[] = [];
+  const heldBy = new Map<string, HeldRow>();
+  const linksBy = new Map<string, LinksRow>();
   let dropped = 0;
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
@@ -145,6 +185,18 @@ function parseLines(text: string): { rows: CallRow[]; dropped: number; rosters: 
       dropped = Math.max(dropped, r.dropped);
     } else if (r && r.k === "roster" && Array.isArray(r.tools) && typeof r.ts === "number") {
       rosters.push({ k: "roster", ts: r.ts, session: String(r.session ?? ""), tools: r.tools.map(String) });
+    } else if (r && r.k === "held" && typeof r.agent === "string" && Array.isArray(r.keys) && typeof r.ts === "number") {
+      // Each key checked as the call row's fields are: one `null` or string in the list threw in
+      // the report and stopped `audit` outright (scoped review). A bad item is left out, and a row
+      // whose every item is bad is no row: it never replaces an older good one (scoped review).
+      const prev = heldBy.get(r.agent);
+      const keys = r.keys.filter(isHeldItem);
+      if ((keys.length || !r.keys.length) && (!prev || r.ts >= prev.ts)) heldBy.set(r.agent, { ...(r as HeldRow), keys });
+    } else if (r && r.k === "links" && typeof r.agent === "string" && typeof r.tool === "string" && Array.isArray(r.uses)) {
+      const key = `${r.agent}\u0000${r.tool}`;
+      const prev = linksBy.get(key);
+      const uses = r.uses.filter(isUseItem);
+      if ((uses.length || !r.uses.length) && (!prev || (r.ts ?? 0) >= prev.ts)) linksBy.set(key, { ...(r as LinksRow), uses });
     } else if (r && r.k === "unconfirmed" && typeof r.tool === "string" && typeof r.ts === "number") {
       unconfirmed.push({ k: "unconfirmed", ts: r.ts, tool: r.tool, agent: typeof r.agent === "string" ? r.agent : "", reason: String(r.reason ?? "") });
     } else if (r && r.k === "call" && typeof r.tool === "string" && typeof r.ts === "number") {
@@ -163,7 +215,7 @@ function parseLines(text: string): { rows: CallRow[]; dropped: number; rosters: 
       });
     }
   }
-  return { rows, dropped, rosters, unconfirmed };
+  return { rows, dropped, rosters, unconfirmed, held: [...heldBy.values()], links: [...linksBy.values()] };
 }
 
 /**
@@ -181,9 +233,22 @@ export function latestRoster(rosters: readonly RosterRow[]): string[] {
   return [...names].sort();
 }
 
+/** A held key as the report reads it: every field it names, a string (live may be null). */
+function isHeldItem(k: unknown): k is HeldCredential {
+  const x = k as Record<string, unknown> | null;
+  return !!x && typeof x === "object" && typeof x.provider === "string" && typeof x.kind === "string"
+    && typeof x.label === "string" && typeof x.source === "string";
+}
+
+/** A link as the report reads it: a ref, and how the tool's code reaches the key. */
+function isUseItem(u: unknown): u is KeyUse {
+  const x = u as Record<string, unknown> | null;
+  return !!x && typeof x === "object" && typeof x.ref === "string";
+}
+
 export function readLedger(file: string = ledgerPath()): LedgerRead {
   const base: LedgerRead = {
-    path: file, exists: false, readable: true, rows: [], dropped: 0, roster: [], unconfirmed: [], coversAll: true,
+    path: file, exists: false, readable: true, rows: [], dropped: 0, roster: [], unconfirmed: [], held: [], links: [], coversAll: true,
     windowStart: null, bytes: 0, cleanEnd: true,
   };
   if (!fs.existsSync(file)) return base;
@@ -196,7 +261,7 @@ export function readLedger(file: string = ledgerPath()): LedgerRead {
     // statement about the developer's own data.
     return { ...base, readable: false };
   }
-  const { rows, dropped, rosters, unconfirmed } = parseLines(buf.toString("utf8"));
+  const { rows, dropped, rosters, unconfirmed, held, links } = parseLines(buf.toString("utf8"));
   rows.sort((a, b) => a.ts - b.ts);
   return {
     ...base,
@@ -204,6 +269,8 @@ export function readLedger(file: string = ledgerPath()): LedgerRead {
     dropped,
     roster: latestRoster(rosters),
     unconfirmed,
+    held,
+    links,
     coversAll: dropped === 0,
     windowStart: rows.length ? rows[0].ts : null,
     bytes: buf.length,
@@ -243,9 +310,13 @@ export function trimLedger(
     // Carried for the same reason, or the screen's count would vanish the first time retention
     // fires. Aged out by the same rule as the calls.
     const keptUnconfirmed = read.unconfirmed.filter((r) => r.ts >= cutoff).slice(-maxRows);
+    // The held keys and each tool's links are carried too: written once per process, they would
+    // otherwise vanish the first time retention fires and the screen would lose its keys.
     const lines = [
       JSON.stringify(trim),
       ...carried.map((r) => JSON.stringify(r)),
+      ...read.held.map((r) => JSON.stringify(r)),
+      ...read.links.map((r) => JSON.stringify(r)),
       ...keptUnconfirmed.map((r) => JSON.stringify(r)),
       ...kept.map((r) => JSON.stringify(r)),
     ].join("\n") + "\n";

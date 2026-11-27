@@ -31,6 +31,7 @@ import { noteBlock, noteGateway, noteHold, noteWrapped, recordCall, refusePlainF
 import { appendUnconfirmed } from "./ledger";
 import { AUDIT_COMMAND, HOLDS_COMMAND } from "./report";
 import { noteToolChange } from "./toolChanges";
+import { heldToSend, linker, markSent, type KeyUse } from "./credentials";
 import { honouredTargets, pyList, scrubResult, unhonouredTargets } from "./scrub";
 
 export interface ProtectOptions extends WatchOptions {
@@ -447,11 +448,14 @@ interface CallContext {
   receiptId?: string;
   /** The AI SDK's id for this call (execute's second argument), for `toModelOutput`. */
   toolCallId?: unknown;
+  /** The held keys this tool's own code links it to (credentials.ts), read once per tool. */
+  credentialRefs?: () => unknown[] | undefined;
 }
 
 function record(c: CallContext, status: string, policy?: string): void {
   try {
-    recordCall(c.name, c.args, c.description, c.opts, { status, policy, posture: c.posture });
+    recordCall(c.name, c.args, c.description, c.opts, { status, policy, posture: c.posture },
+      c.credentialRefs as (() => KeyUse[] | undefined) | undefined);
   } catch {
     /* a ledger problem is never a tool problem */
   }
@@ -551,8 +555,10 @@ async function onHold(c: CallContext, body: Record<string, any>): Promise<unknow
     // no gateway and no dashboard shows its holds), as the Python SDK prints it.
     out(`   Waiting up to ${limit}s for a person to Approve or Deny.`);
     for (const line of wrapWords(how, 90)) out(`   ${line}`);
-    // The gateway's words name the Python CLI; this package has the same command.
-    out(`   From this package: ${HOLDS_COMMAND}, then ${HOLDS_COMMAND} approve|deny <receipt>.`);
+    // The gateway's words name the Python CLI; this package has the same command. Only its LIST:
+    // only the hosted gateway sends this line, and there a person signed in at /app answers, so
+    // approve|deny run with the project's key (the agent's) are refused.
+    out(`   From this package: ${HOLDS_COMMAND} lists what is waiting.`);
     out("   Nothing runs until they do.");
   } else {
     out(`   Waiting up to ${limit}s for a person to Approve or Deny`);
@@ -619,6 +625,9 @@ async function onHold(c: CallContext, body: Record<string, any>): Promise<unknow
   return pyJson({ error: "AgentX Human Escalation Timed Out", instruction: `No person decided within ${limit}s, so this action was NOT run and the request has expired. Do not retry it. Find an alternative path or fail the task, and say the action needs a person to run it.` });
 }
 
+// Whether "this key is set to enforce on the gateway" was said in this process.
+let keyPostureSaid = false;
+
 async function decide(c: CallContext): Promise<unknown> {
   if (c.posture === "audit") auditBanner(c.opts.posture !== undefined);
   out(`🛡️ [AgentX SDK] Checking '${c.name}'...`);
@@ -639,8 +648,12 @@ async function decide(c: CallContext): Promise<unknown> {
     budgetPoolId: c.opts.budgetPoolId || (process.env.AGENTX_BUDGET_POOL_ID ?? "").trim() || undefined,
     watchSource: watchSource(c.opts.posture, c.posture),
     environment: callEnvironment(),
+    credentials: heldToSend(c.opts.agentId ?? "ts-agent"),
+    credentialRefs: c.credentialRefs ? c.credentialRefs() : undefined,
   });
   const outcome = await postEvaluate(c.cfg, payload);
+  // The held list counts as delivered only once a gateway gave a verdict on the call carrying it.
+  if (payload.credentials && outcome.kind === "verdict") markSent(c.opts.agentId ?? "ts-agent");
   noteGateway({ answered: gatewayAnswered(outcome), reasoning: outcome.kind === "verdict" ? outcome.reasoning : null, posture: c.posture });
 
   if (outcome.kind === "unreachable") return onNoVerdict(c, outcome.reason, outcome.identified, outcome.detail);
@@ -657,6 +670,17 @@ async function decide(c: CallContext): Promise<unknown> {
     err(`[AgentX] '${c.name}' did NOT run: ${outcome.message}`);
     refused(c, outcome.cause);
     return `AgentX System Error: ${outcome.message}`;
+  }
+
+  // The gateway keeps this key's posture and it enforces: a call set here to only watch is
+  // checked as an enforcing one (a block stops it, a hold waits for the person), as Python does.
+  // A call may be stricter than its key, never looser.
+  if (c.posture === "audit" && outcome.keyPosture === "enforce") {
+    c.posture = "enforce";
+    if (!keyPostureSaid) {
+      keyPostureSaid = true;
+      out("🔒 [AgentX SDK] This AgentX key is set to enforce on the gateway, so the calls the gateway checks are enforced even where this code says only watch. A person changes that at agentx-core.com/app.");
+    }
   }
 
   const body = cleanVerdict(outcome.body);
@@ -811,6 +835,8 @@ export function agentxProtect<T extends WatchableTool>(tool: T, opts: ProtectOpt
   noteWrapped(name);
   // A tool a team rule names, changed since this project last ran it, says so once (toolChanges.ts).
   noteToolChange(name, original);
+  // Which of the agent's keys this tool uses, as far as its own code says (credentials.ts).
+  const credentialRefs = linker(original);
   const description = typeof tool.description === "string" ? tool.description : undefined;
   const execute = async function (this: unknown, ...callArgs: any[]) {
     const self = this;
@@ -827,7 +853,7 @@ export function agentxProtect<T extends WatchableTool>(tool: T, opts: ProtectOpt
     if (!key) {
       // No key: there is no gateway to ask. Record and run, as `agentxWatch` does.
       try {
-        recordCall(name, callArgs[0], description, opts);
+        recordCall(name, callArgs[0], description, opts, undefined, credentialRefs);
       } catch {
         /* a ledger problem is never a tool problem */
       }
@@ -841,6 +867,7 @@ export function agentxProtect<T extends WatchableTool>(tool: T, opts: ProtectOpt
       run,
       receiptId: taken.receiptId,
       toolCallId: callArgs[1] && typeof callArgs[1] === "object" ? (callArgs[1] as { toolCallId?: unknown }).toolCallId : undefined,
+      credentialRefs,
     };
     return decide(c);
   };

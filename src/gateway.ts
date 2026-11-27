@@ -137,8 +137,9 @@ export function resolveAdminKey(urlSource: GatewayAddress["source"], e: Env = en
   return [undefined, undefined];
 }
 
-/** The fetch standard's "bad ports" (https://fetch.spec.whatwg.org/#port-blocking). */
-const FETCH_BAD_PORTS = new Set([1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95,
+/** The fetch standard's "bad ports" (https://fetch.spec.whatwg.org/#port-blocking). Exported for the
+ *  tests' port helper (test/fetchablePort.ts), not from the package index. */
+export const FETCH_BAD_PORTS = new Set([1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95,
   101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513,
   514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049,
   3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080]);
@@ -299,6 +300,11 @@ export interface EvaluateRequest {
   watchSource?: string;
   /** Where this deployment runs (`AGENTX_ENVIRONMENT`), already checked by `callEnvironment`. */
   environment?: string;
+  /** The keys this agent holds, described without the key (credentials.ts), on its first call
+   * and then at most every few minutes. */
+  credentials?: unknown[];
+  /** The held keys this tool's own code links it to. */
+  credentialRefs?: unknown[];
 }
 
 /** `^[a-z0-9_-]{1,32}$`, as the gateway and the Python SDK check it. */
@@ -341,6 +347,9 @@ export function buildPayload(req: EvaluateRequest): Record<string, unknown> {
   if (req.budgetPoolId) payload.budget_pool_id = String(req.budgetPoolId);
   // A team rule's number may differ per environment. Sent only when set.
   if (req.environment) payload.environment = req.environment;
+  // Watch only: the gateway records these, never decides on them. Neither carries a key's value.
+  if (req.credentials && req.credentials.length) payload.credentials = req.credentials;
+  if (req.credentialRefs && req.credentialRefs.length) payload.credential_refs = req.credentialRefs;
   if (req.posture === "audit") {
     payload.enforcement = "audit";
     // This client releases every verdict while watching, holds included, so the gateway need
@@ -352,6 +361,10 @@ export function buildPayload(req: EvaluateRequest): Record<string, unknown> {
   payload.client_timeout_s = EVALUATE_TIMEOUT_S;
   // What `scrub.ts` can redact, so the gateway asks for nothing this package cannot do.
   payload.scrubbable_categories = [...SCRUBBABLE_CATEGORIES];
+  // This package stops a watched call when the gateway says the KEY enforces (`keyPosture`,
+  // from `X-AgentX-Posture`), as the Python client does; a gateway that keeps a posture per key
+  // records a watched call from a client without this marker as "ran against this key's setting".
+  payload.obeys_posture = true;
   return payload;
 }
 
@@ -364,7 +377,9 @@ export function buildPayload(req: EvaluateRequest): Record<string, unknown> {
  *   `error`        the gateway answered and the call cannot go ahead (bad key, refused, bad address)
  */
 export type Outcome =
-  | { kind: "verdict"; body: Record<string, any>; reasoning: boolean | null }
+  // `keyPosture`: "enforce" when the gateway keeps this key's posture and it enforces a call that
+  // asked to only watch (the `X-AgentX-Posture` header, never the body).
+  | { kind: "verdict"; body: Record<string, any>; reasoning: boolean | null; keyPosture: "enforce" | null }
   | { kind: "unreachable"; reason: string; detail?: string; identified: boolean }
   | { kind: "error"; message: string; detail?: string; answered?: boolean; cause: ErrorCause };
 
@@ -464,7 +479,8 @@ export async function postEvaluate(cfg: GatewayConfig, payload: Record<string, u
       return { kind: "unreachable", reason: "non_verdict_body", detail: text.slice(0, 300), identified };
     }
     // The reasoning tier rides a header on every verdict (Python reads it the same way).
-    return { kind: "verdict", body: body as Record<string, any>, reasoning: identified ? reasoningHeader === "1" : null };
+    const keyPosture = (res.headers.get("x-agentx-posture") || "").trim().toLowerCase() === "enforce" ? "enforce" : null;
+    return { kind: "verdict", body: body as Record<string, any>, reasoning: identified ? reasoningHeader === "1" : null, keyPosture };
   } catch {
     if (controller.signal.aborted) return { kind: "unreachable", reason: "timeout", identified: false };
     return { kind: "unreachable", reason: "connection_error", identified: false };

@@ -83,7 +83,7 @@ export async function evidence(args: string[], io: Io): Promise<number> {
     return 1;
   }
   if (answer.code === 401 || answer.code === 403) {
-    say(`\n❌ Your gateway did not accept this key (${answer.code}).`);
+    say(`\n❌ Your gateway did not accept this AgentX key (${answer.code}).`);
     return 1;
   }
   const doc = answer.body && typeof answer.body === "object" ? (answer.body as Record<string, unknown>) : null;

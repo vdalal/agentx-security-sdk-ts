@@ -14,6 +14,7 @@
 import { SURFACE_LABELS, CLASS_OTHER, type TargetClass } from "./shape";
 import { RETENTION_DAYS, RETENTION_MAX_ROWS, type CallRow, type LedgerRead } from "./ledger";
 import { sdkVersion } from "./pulse";
+import { DEV_ENVIRONMENTS, refOf } from "./credentials";
 
 /** The wire-format version of `--json`. Its own namespace: this package versions independently of the Python `agentx.audit/1`. */
 export const AUDIT_SCHEMA = "agentx.ts-audit/1";
@@ -192,15 +193,28 @@ function ledgerPathLine(read: LedgerRead, indent: string): string {
   return `${indent}${read.path}${read.exists ? "" : "  (not created yet)"}`;
 }
 
-function emptyScreen(read: LedgerRead): string[] {
+function emptyScreen(read: LedgerRead, withKeys = false): string[] {
+  // The grouped screen keeps the keys block here too, as Python's does: keys rows outlive the
+  // calls a trim ages out, so a quiet folder still shows what its agents hold (scoped review).
+  const keys = withKeys ? keysLines(read) : [];
+  // Retention removed every call: "yet" was false beside a key "used in the code of refund", and
+  // a keys row is written at a wrapped tool's call, so the wrap snippet asked for what was done
+  // (founder walk 2026-11-25, "Fix on this branch"). Only age can empty a ledger (the row limit
+  // keeps the newest), so the days alone. The Python `agentx audit` words.
+  const first = read.dropped
+    ? [`  No calls in the last ${RETENTION_DAYS} days; older ones are removed.`]
+    : ["  No calls recorded yet."];
+  const next = read.held.length
+    ? ["  Run your agent as usual, then run this again."]
+    : ["  AgentX records every wrapped tool call. If you have not wrapped a tool yet:", "",
+       ...WRAP_SNIPPET.map((l) => "      " + l)];
   return [
-    "  No calls recorded yet.",
+    ...first,
     ledgerPathLine(read, "     "),
     "     The record is per folder: run this from the folder your agent ran in.",
     "",
-    "  AgentX records every wrapped tool call. If you have not wrapped a tool yet:",
-    "",
-    ...WRAP_SNIPPET.map((l) => "      " + l),
+    ...(keys.length ? [...keys, ""] : []),
+    ...next,
     "",
     RULE,
   ];
@@ -236,6 +250,185 @@ const DID_NOT_RUN = new Set(["CHALLENGED", "HELD", "REFUSED", "HALTED"]);
 /** The tools in this ledger with at least one call that RAN. A row is not a run (review). */
 function toolsThatRan(read: LedgerRead): Set<string> {
   return new Set(read.rows.filter((r) => !DID_NOT_RUN.has(r.status ?? "")).map((r) => r.tool || "(unnamed)"));
+}
+
+export interface HeldKeyView {
+  ref: string; source: string; provider: string; kind: string; label: string;
+  live: boolean | null; last4?: string; account?: string; environment?: string;
+  tools: string[]; used_by: number;
+}
+
+/** Every agent's held keys with the calls whose tool's code uses each, and the three flags, as
+ * the Python ledger's get_held_keys gives them. Null when no key was recorded. */
+export function heldKeys(read: LedgerRead): { agents: { agent: string; keys: HeldKeyView[] }[]; flags: Record<string, unknown>[] } | null {
+  if (!read.held?.length) return null;  // a read made before these rows existed has no field
+  const links = read.links ?? [];
+  const agents = [...read.held].sort((a, b) => (a.agent < b.agent ? -1 : a.agent > b.agent ? 1 : 0)).map((h) => {
+    const keys = h.keys.map((k) => {
+      const ref = refOf(k);
+      const tools = links.filter((l) => l.agent === h.agent && l.uses.some((u) => u.ref === ref)).map((l) => l.tool).sort();
+      const used = read.rows.filter((r) => r.agent === h.agent && tools.includes(r.tool)).length;
+      return {
+        ref, source: k.source, provider: k.provider, kind: k.kind, label: k.label, live: k.live,
+        ...(k.last4 ? { last4: k.last4 } : {}), ...(k.account ? { account: k.account } : {}),
+        ...(h.environment ? { environment: h.environment } : {}), tools, used_by: used,
+      };
+    });
+    return { agent: h.agent, keys };
+  });
+  const flags: Record<string, unknown>[] = [];
+  const holders = new Map<string, Set<string>>();
+  for (const a of agents) {
+    for (const k of a.keys) {
+      if (k.live && DEV_ENVIRONMENTS.includes(k.environment ?? "")) flags.push({ flag: "live_in_dev", agent: a.agent, ref: k.ref });
+      if (k.kind === "access_key_long_lived") flags.push({ flag: "long_lived_aws", agent: a.agent, ref: k.ref });
+      if (!k.ref.startsWith("env:")) holders.set(k.ref, (holders.get(k.ref) ?? new Set()).add(a.agent));
+    }
+  }
+  for (const [ref, who] of [...holders.entries()].sort()) {
+    if (who.size > 1) flags.push({ flag: "shared", agents: [...who].sort(), ref });
+  }
+  return { agents, flags };
+}
+
+/** "Stripe live secret key ...4f2a (STRIPE_SECRET_KEY)", never the key. */
+function keyDesc(k: HeldKeyView): string {
+  let what = `${k.provider} ${k.label}`;
+  if (k.last4) what += ` ...${k.last4}`;
+  else if (k.account) what += ` ${k.account}`;
+  return what;
+}
+
+function keyWords(k: HeldKeyView): string {
+  return `${keyDesc(k)} (${k.source})`;
+}
+
+function andList(names: string[]): string {
+  const n = names.map((x) => x || "an agent with no name");
+  if (!n.length) n.push("an agent with no name");
+  return n.length === 1 ? n[0] : `${n.slice(0, -1).join(", ")} and ${n[n.length - 1]}`;
+}
+
+/** What makes two held rows one key: a fingerprint id whichever variable holds it; a connection
+ * string (no fingerprint) by provider, user, host and variable; anything else by its ref and its
+ * account, since a ref with no id is only the variable's name (AWS_PROFILE=prod and =staging are
+ * two profiles; scoped review). The Python cli.py _key_id. */
+function keyId(k: HeldKeyView): string {
+  return k.kind === "connection_string" && k.account
+    ? `host\u0000${k.provider}\u0000${k.account}\u0000${k.source}` : `ref\u0000${k.ref}\u0000${k.account ?? ""}`;
+}
+
+type KeyGroupView = { key: HeldKeyView; holders: string[]; sources: string[]; used: Map<string, number>; tools: string[]; byHost: boolean };
+
+/** One entry per key (`keyId`). A key in two variables is two rows, each with the key's full call
+ * count, so an agent's count is the largest of its rows, never their sum. `used` is a Map so its
+ * order is the holders' order (an object puts number-like names first). `tools` are the tools
+ * whose code uses the key, kept when their calls are not (retention). The Python _key_groups. */
+function keyGroups(agents: { agent: string; keys: HeldKeyView[] }[]): KeyGroupView[] {
+  const groups = new Map<string, KeyGroupView>();
+  for (const a of agents) {
+    for (const k of a.keys) {
+      const id = keyId(k);
+      const g = groups.get(id) ?? { key: k, holders: [], sources: [], used: new Map<string, number>(), tools: [], byHost: id.startsWith("host") };
+      groups.set(id, g);
+      if (!g.holders.includes(a.agent)) g.holders.push(a.agent);
+      if (!g.sources.includes(k.source)) g.sources.push(k.source);
+      for (const t of k.tools) if (!g.tools.includes(t)) g.tools.push(t);
+      g.used.set(a.agent, Math.max(g.used.get(a.agent) ?? 0, k.used_by || 0));
+    }
+  }
+  return [...groups.values()];
+}
+
+/** Seen: a kept call used the key, or a tool's code uses it and its calls were trimmed (scoped
+ * review: that key read "not seen in any tool's code"). The Python _seen. */
+function seen(g: KeyGroupView): boolean {
+  return [...g.used.values()].some((n) => n) || g.tools.length > 0;
+}
+
+/** "billing holds 5 keys; its tools were seen using 2 (Slack, Stripe)." Counted by key, not by
+ * row. The Python words. */
+function agentSummary(a: { agent: string; keys: HeldKeyView[] }): string {
+  const groups = keyGroups([a]);
+  const used = groups.filter(seen);
+  const providers = [...new Set(used.map((g) => g.key.provider))];
+  const name = a.agent || "An agent with no name";
+  return used.length
+    ? `${name} holds ${plural(groups.length, "key")}; its tools were seen using ${used.length} (${providers.join(", ")}).`
+    : `${name} holds ${plural(groups.length, "key")}; none was seen in its tools' code.`;
+}
+
+/** Two warnings, one line each, the agents merged: a live key in a dev or test run, a long-lived
+ * AWS key. A key several agents hold is a note on its row. The Python words (cli.py _flag_sentences). */
+function flagSentences(flags: Record<string, unknown>[], agents: { agent: string; keys: HeldKeyView[] }[]): string[] {
+  const find = (agent: string, ref: unknown) => agents.find((a) => a.agent === agent)?.keys.find((x) => x.ref === ref);
+  const groups = new Map<string, { kind: string; ref: unknown; env: string; who: string[] }>();
+  for (const f of flags) {
+    if (f.flag !== "live_in_dev" && f.flag !== "long_lived_aws") continue;
+    const agent = typeof f.agent === "string" ? f.agent : "";
+    const env = f.flag === "live_in_dev" ? find(agent, f.ref)?.environment ?? "" : "";
+    const key = `${f.flag}\u0000${String(f.ref)}\u0000${env}`;
+    const g = groups.get(key) ?? { kind: f.flag, ref: f.ref, env, who: [] };
+    groups.set(key, g);
+    if (!g.who.includes(agent)) g.who.push(agent);
+  }
+  return [...groups.values()].map(({ kind, ref, env, who }) => {
+    const k = find(who[0], ref);
+    const what = k ? keyDesc(k) : "A key";
+    const names = who.map((n) => n || "an agent with no name").join(", ");
+    if (kind === "live_in_dev") {
+      const where = env ? `runs set to AGENTX_ENVIRONMENT=${env}` : "runs named dev or test";
+      return `${what}, in ${where} (${names}): test calls with it are real. Use a test key there.`;
+    }
+    return `${what} (${names}): it works until someone deletes it. Use temporary credentials (ASIA..., from a role) instead.`;
+  });
+}
+
+/** `text` wrapped at 75 columns on spaces, each line indented by `indent`; never truncated. */
+function wrapAt75(text: string, indent: string): string[] {
+  const out: string[] = [];
+  let line = indent;
+  for (const word of text.split(" ")) {
+    if (line.trim() && (line + " " + word).length > 75) {
+      out.push(line);
+      line = indent + "  " + word;
+    } else {
+      line = line.trim() ? `${line} ${word}` : indent + word;
+    }
+  }
+  if (line.trim()) out.push(line);
+  return out;
+}
+
+/** The keys block, the Python `agentx audit` one's words; empty when no key was recorded. */
+export function keysLines(read: LedgerRead): string[] {
+  const data = heldKeys(read);
+  if (!data) return [];
+  const named = data.agents.length > 1;
+  const out = ["  Keys your agents hold (read from their environment, never the key itself)"];
+  // What each agent could touch leads; a key several agents hold is a note on its row, not a
+  // warning. The Python `agentx audit` order and words.
+  for (const a of data.agents) out.push(...wrapAt75(agentSummary(a), "    "));
+  // One line per key, the agents holding it named first. The Python `agentx audit` words.
+  let unseen = false;
+  for (const g of keyGroups(data.agents)) {
+    const total = [...g.used.values()].reduce((n, c) => n + c, 0);
+    unseen = unseen || !seen(g);
+    const users = [...g.used.entries()].filter(([, n]) => n).map(([a, n]) => [a || "no agent name", n] as const);
+    const tools = g.tools.map((t) => t || "a tool with no name");
+    const toolList = tools.length === 1 ? tools[0] : `${tools.slice(0, -1).join(", ")} and ${tools[tools.length - 1]}`;
+    const said = !total && tools.length ? `used in the code of ${toolList} (no call to ${tools.length === 1 ? "it" : "them"} is on record)`
+      : !total ? "not seen in any tool's code"
+      : g.holders.length === 1 ? `used by ${plural(total, "call")}`
+      : `used by ${plural(total, "call")} (${users.length === 1 ? users[0][0] : users.map(([a, n]) => `${a} ${n}`).join(", ")})`;
+    const who = named ? `${g.holders.map((h) => h || "an agent with no name").join(", ")}: ` : "";
+    const note = g.byHost && g.holders.length > 1 ? "; same user and host, the password is never kept, so it may differ" : "";
+    out.push(...wrapAt75(`${who}${keyDesc(g.key)} (${g.sources.join(", ")}), ${said}${note}`, "    "));
+  }
+  // A stranger read: "no call's code uses it" read as unused. The Python and /app sentence.
+  if (unseen) out.push(...wrapAt75("A key not seen may still be in use: a library can find a key on its own, or it can be set up outside the tool's code. Check before you revoke one.", "    "));
+  for (const line of flagSentences(data.flags, data.agents)) out.push(...wrapAt75(`! ${line}`, "    "));
+  return out;
 }
 
 function rosterLine(read: LedgerRead, indent = "  "): string[] {
@@ -295,7 +488,7 @@ export function renderTools(read: LedgerRead, opts: ViewOptions = {}, novelty: r
     "🔎 WHAT YOUR AGENT DID                    (local to this ledger)",
     RULE,
   ];
-  if (!read.rows.length) return [...out, ...emptyScreen(read)].join("\n");
+  if (!read.rows.length) return [...out, ...emptyScreen(read, true)].join("\n");
 
   out.push(...trimmedNote(read));
   const tools = summariseTools(read.rows);
@@ -303,6 +496,7 @@ export function renderTools(read: LedgerRead, opts: ViewOptions = {}, novelty: r
   const shown = limit === null ? tools : tools.slice(0, limit);
   out.push(`  ${plural(read.rows.length, "call")} across ${plural(tools.length, "tool")}${sincePhrase(read.windowStart)}${zonePhrase()}`);
   out.push(...rosterLine(read));
+  out.push(...keysLines(read));
   out.push(...gatewayLines(read));
   out.push(...unconfirmedLines(read));
   if (shown.length < tools.length) {
@@ -539,6 +733,8 @@ export function jsonPayload(read: LedgerRead, view: "tools" | "calls", opts: Vie
     // consumer must be able to tell "this run wrapped nothing" from "this ledger predates the
     // roster and cannot answer", which an empty array collapses into one.
     base.roster = read.roster.length ? read.roster : null;
+    // The keys each agent held, described without the key; null, the roster's rule, when none.
+    base.held_keys = heldKeys(read);
     // Never RAN, which is not "never called": a tool whose calls were all stopped, held or refused
     // is in it (review).
     const ranSet = toolsThatRan(read);

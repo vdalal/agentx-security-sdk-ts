@@ -95,6 +95,23 @@ It only appears when something actually changed. A quiet run prints nothing at a
 The second line is the denominator the call list cannot give you: three tools were handed to
 the model and it never reached for them.
 
+## The keys your agent holds
+
+The same screen lists the API keys and connection strings in your agent's environment, described
+without the key, and how many calls used each:
+
+```
+  Keys your agents hold (read from their environment, never the key itself)
+    Stripe live secret key ...4f2a (STRIPE_SECRET_KEY), used by 2 calls
+```
+
+A call "uses" a key only when the tool's own code shows it: it reads the variable
+(`process.env.STRIPE_SECRET_KEY`), constructs a client with it (`new OpenAI({ apiKey:
+process.env.X })`), or is `new OpenAI()` / `new Anthropic()` given no key. A client made outside
+the tool's `execute` cannot be followed and is not counted. The package parses a tool's code on
+your machine with acorn, its one runtime dependency; the code is never sent anywhere. Never the key or a password; with an AgentX key, the same
+description reaches the gateway and agentx-core.com/app shows it on the Keys tab.
+
 ## Reading the record in CI
 
 ```bash

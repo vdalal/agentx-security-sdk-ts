@@ -14,12 +14,39 @@
  * different wrapper over the same record, not a rewrite.
  */
 import { callShape, type Action } from "./shape";
-import { appendCall, appendRoster, ledgerPath, readLedger, trimLedger, type CallRow } from "./ledger";
+import { appendCall, appendKeys, appendRoster, ledgerPath, readLedger, trimLedger, type CallRow } from "./ledger";
 import { readNovelty, advanceMark, sessionNoveltyLine, noveltyPath } from "./novelty";
 import * as pulse from "./pulse";
-import { resolveApiKey, resolvePosture } from "./gateway";
+import { callEnvironment, resolveApiKey, resolvePosture } from "./gateway";
 import { AUDIT_COMMAND, plural } from "./report";
 import { noteToolChange } from "./toolChanges";
+import { held, linker, type KeyUse } from "./credentials";
+
+// The keys on this machine's ledger (`agentx-ts` report), once per process per agent and per tool,
+// never per call: written right after a call's own row, so the ledger exists. Never throws.
+const heldNoted = new Set<string>();
+const linksNoted = new Set<string>();
+
+// `links` is the calling wrapper's own linker, never one looked up by tool name: two wrapped tools
+// with one name (one per agent) took each other's links from a name-keyed registry (scoped review).
+function noteKeys(agent: string, tool: string, file: string, links?: () => KeyUse[] | undefined): void {
+  try {
+    if (!heldNoted.has(agent)) {
+      const keys = held();
+      const environment = callEnvironment();
+      if (!keys.length || appendKeys({ k: "held", ts: Date.now(), agent, ...(environment ? { environment } : {}), keys }, file)) {
+        heldNoted.add(agent);
+      }
+    }
+    const lk = `${agent}\u0000${tool}`;
+    if (!linksNoted.has(lk)) {
+      const uses = links?.() ?? [];
+      if (!uses.length || appendKeys({ k: "links", ts: Date.now(), agent, tool, uses }, file)) linksNoted.add(lk);
+    }
+  } catch {
+    /* keys on the ledger are a nicety; never a tool problem */
+  }
+}
 
 /**
  * Any object with an `execute` function: a Vercel AI SDK `tool()`, or your own. A LangChain.js
@@ -91,6 +118,8 @@ export function __resetSessionForTests(): void {
   session.policyBlocks = 0;
   session.auditCalls = 0;
   session.auditTools.clear();
+  heldNoted.clear();
+  linksNoted.clear();
 }
 
 /**
@@ -297,7 +326,7 @@ export function noteWrapped(name: string): void {
  * Count and record one call. `agentxWatch` calls it for every call; `agentxProtect` calls it with
  * the gateway's verdict. Throws only what the ledger write throws; callers swallow it.
  */
-export function recordCall(name: string, args: unknown, description: string | undefined, opts: WatchOptions, verdict?: CallVerdict): void {
+export function recordCall(name: string, args: unknown, description: string | undefined, opts: WatchOptions, verdict?: CallVerdict, links?: () => KeyUse[] | undefined): void {
   installHooks();
   session.totalCalls += 1;
   session.toolNames.add(name);
@@ -306,10 +335,10 @@ export function recordCall(name: string, args: unknown, description: string | un
     session.auditCalls += 1;
     session.auditTools.add(name);
   }
-  record(name, args, description, opts, verdict);
+  record(name, args, description, opts, verdict, links);
 }
 
-function record(name: string, args: unknown, description: string | undefined, opts: WatchOptions, verdict?: CallVerdict): void {
+function record(name: string, args: unknown, description: string | undefined, opts: WatchOptions, verdict?: CallVerdict, links?: () => KeyUse[] | undefined): void {
   // REDUCE FIRST. Only the shape exists past this line; there is no variable holding a value
   // for the ledger writer to reach.
   const shape = callShape(name, args, description, opts.action);
@@ -326,6 +355,7 @@ function record(name: string, args: unknown, description: string | undefined, op
   };
   const file = ledgerPath();
   const { created } = appendCall(row, file);
+  noteKeys(row.agent, name, file, links);
   // 🔴 KEYED ON LEDGER CREATION, AND AN ATTEMPT TO WIDEN THAT WAS REVERTED. Someone upgrading
   // from a version that wrote no mark file already has a ledger, so `created` is false for them
   // forever and they are never told about `.agentx-novelty.json`. The fix tried was to also fire
@@ -449,10 +479,13 @@ export function agentxWatch<T extends WatchableTool>(tool: T, opts: WatchOptions
   noteWrapped(name);
   // A tool a team rule names, changed since this project last ran it, says so once (toolChanges.ts).
   noteToolChange(name, original);
+  // Which of the agent's keys this tool's own code uses, for the ledger (credentials.ts): this
+  // wrapper's own, handed to each call's record.
+  const links = linker(original);
   const description = typeof tool.description === "string" ? tool.description : undefined;
   const execute = function (this: unknown, ...callArgs: any[]) {
     try {
-      recordCall(name, callArgs[0], description, opts);
+      recordCall(name, callArgs[0], description, opts, undefined, links);
     } catch {
       /* a ledger problem is never a tool problem */
     }
