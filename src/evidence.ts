@@ -39,6 +39,27 @@ function valueOf(args: string[], flag: string): string | null | undefined {
   return v && !v.startsWith("--") ? v : null;
 }
 
+/**
+ * The line printed beside a written file: how many agents and tools it covers, and that it covers
+ * only what AgentX recorded (Python's `evidence.coverage_line`, word for word). Null for a file
+ * with no coverage field (a gateway older than it), so nothing is said about what it never stated.
+ */
+export function coverageLine(doc: Record<string, unknown>): string | null {
+  if (!("coverage" in doc)) return null;
+  const rows = doc.coverage;
+  if (!Array.isArray(rows)) return "Which agents and tools this file covers could not be read.";
+  if (rows.length === 0) return "It covers no agent yet: the record holds no tool call.";
+  // A row that is not an object is counted by nothing; with no object left, the coverage was not
+  // read. Python's coverage_line filters the same way, so both doors count the same file alike.
+  const objects = rows.filter((r): r is Record<string, unknown> =>
+    r !== null && typeof r === "object" && !Array.isArray(r));
+  if (objects.length === 0) return "Which agents and tools this file covers could not be read.";
+  const agents = new Set(objects.map((r) => String(r.agent))).size;
+  const tools = new Set(objects.map((r) => String(r.tool))).size;
+  return `It covers ${plural(agents, "agent")} and ${plural(tools, "tool")}, counting only calls AgentX `
+    + "recorded; the file's coverage_note says which calls those are.";
+}
+
 export async function evidence(args: string[], io: Io): Promise<number> {
   const e = io.env ?? process.env;
   const known = new Set(["--out", "--json", "--head"]);
@@ -130,6 +151,8 @@ export async function evidence(args: string[], io: Io): Promise<number> {
   // The same lines as Python's `agentx evidence --gateway`. "off", not "switched off": a rule is
   // also off when no limit is set for it, which nobody switched (its `why` in the file says which).
   say(`Wrote ${path}: ${plural(rules, "rule")} in force, ${off} off, ${calls}.`);
+  const covered = coverageLine(doc);
+  if (covered) say(sanitizeDetail(covered, 300));
   // The one value the reader is told to keep and check later, so it is printed, not left at the
   // bottom of the file.
   if (typeof doc.record_head === "string" && doc.record_head) {
