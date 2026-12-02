@@ -198,8 +198,8 @@ function emptyScreen(read: LedgerRead, withKeys = false): string[] {
   // calls a trim ages out, so a quiet folder still shows what its agents hold (scoped review).
   const keys = withKeys ? keysLines(read) : [];
   // Retention removed every call: "yet" was false beside a key "used in the code of refund", and
-  // a keys row is written at a wrapped tool's call, so the wrap snippet asked for what was done
-  // (founder walk 2026-11-25, "Fix on this branch"). Only age can empty a ledger (the row limit
+  // a keys row is written at a wrapped tool's call, so the wrap snippet asked for what was done.
+  // Only age can empty a ledger (the row limit
   // keeps the newest), so the days alone. The Python `agentx audit` words.
   const first = read.dropped
     ? [`  No calls in the last ${RETENTION_DAYS} days; older ones are removed.`]

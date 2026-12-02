@@ -4,8 +4,8 @@
  * `verify` if it has one.
  *
  * WITH A KEY THIS IS THE PYTHON `@agentx_protect` EXPERIENCE, ported line by line from
- * `agentx_sdk/decorators.py` (founder 2026-10-17: "when they interface with the gateway with a
- * key, the experience is the same"). The same lines on stdout and stderr, the same block string
+ * `agentx_sdk/decorators.py`: with a key, the experience is the same in both languages. The
+ * same lines on stdout and stderr, the same block string
  * handed to the model, the same wait for a person on a held call, the same environment
  * variables. `gateway.ts` holds the request and the reading of the answer.
  *
@@ -31,7 +31,8 @@ import { noteBlock, noteGateway, noteHold, noteWrapped, recordCall, refusePlainF
 import { appendUnconfirmed } from "./ledger";
 import { AUDIT_COMMAND, HOLDS_COMMAND } from "./report";
 import { noteToolChange } from "./toolChanges";
-import { heldToSend, linker, markSent, type KeyUse } from "./credentials";
+import { held, heldToSend, linker, markSent, refOf, type KeyUse } from "./credentials";
+import { environmentFields, failedDecision, forKeys } from "./environments";
 import { honouredTargets, pyList, scrubResult, unhonouredTargets } from "./scrub";
 
 export interface ProtectOptions extends WatchOptions {
@@ -462,13 +463,13 @@ function record(c: CallContext, status: string, policy?: string): void {
 }
 
 /**
- * ONE ROW PER CALL, WHATEVER HAPPENED TO IT, as `agentxWatch` writes one for every call (founder
- * 2026-10-17). A call that did not run says why: CHALLENGED (the gateway stopped it), HELD (held
+ * ONE ROW PER CALL, WHATEVER HAPPENED TO IT, as `agentxWatch` writes one for every call. A call
+ * that did not run says why: CHALLENGED (the gateway stopped it), HELD (held
  * for a person, not approved), REFUSED (no verdict could be had: fail-closed, a key or address
  * error, an answer this client does not know), HALTED (a loop breaker stopped it: the gateway's
  * loop abort, the offline loop breaker). HALTED is never CHALLENGED, which readers count as a
- * policy block, and never REFUSED, whose words say no verdict could be had (founder 2026-10-17,
- * option A; the Python SDK records it the same way). Before, these left no row, so a run that
+ * policy block, and never REFUSED, whose words say no verdict could be had (the Python SDK
+ * records it the same way). Before, these left no row, so a run that
  * only refused ended with no summary at all.
  */
 function refused(c: CallContext, why?: string): void {
@@ -628,6 +629,24 @@ async function onHold(c: CallContext, body: Record<string, any>): Promise<unknow
 // Whether "this key is set to enforce on the gateway" was said in this process.
 let keyPostureSaid = false;
 
+/** The environment fields for a call whose tool uses the held keys `refs` names. Never throws:
+ * a failure is unknown while a map exists, else the declared AGENTX_ENVIRONMENT
+ * (`failedDecision`). */
+function callLands(refs: KeyUse[] | undefined): ReturnType<typeof environmentFields> {
+  try {
+    const wanted = new Set((refs ?? []).map((r) => r.ref));
+    const keys = held();
+    return environmentFields(forKeys(keys, new Set(keys.filter((d) => wanted.has(refOf(d))).map((d) => d.source))));
+  } catch {
+    try {
+      return environmentFields(failedDecision(callEnvironment()));
+    } catch {
+      const declared = callEnvironment();
+      return declared ? { environment: declared } : {};
+    }
+  }
+}
+
 async function decide(c: CallContext): Promise<unknown> {
   if (c.posture === "audit") auditBanner(c.opts.posture !== undefined);
   out(`🛡️ [AgentX SDK] Checking '${c.name}'...`);
@@ -635,6 +654,7 @@ async function decide(c: CallContext): Promise<unknown> {
   // Python adds the estimate on every call before asking, at least one token each.
   const sent = flattenQuery(c.args).length + `Autonomous validation thread tracking function route: '${c.name}'`.length;
   spend.estimatedTokens += Math.max(1, Math.floor(sent / 4));
+  const refs = c.credentialRefs ? c.credentialRefs() : undefined;
   const payload = buildPayload({
     agentId: c.opts.agentId ?? "ts-agent",
     tool: c.name,
@@ -647,9 +667,11 @@ async function decide(c: CallContext): Promise<unknown> {
     sessionCostUsd: spend.reportedCostUsd,
     budgetPoolId: c.opts.budgetPoolId || (process.env.AGENTX_BUDGET_POOL_ID ?? "").trim() || undefined,
     watchSource: watchSource(c.opts.posture, c.posture),
-    environment: callEnvironment(),
+    // Where this call lands: from the keys this tool's code uses, through the map in
+    // .agentx/environments.json, else AGENTX_ENVIRONMENT (environments.ts).
+    ...callLands(refs as KeyUse[] | undefined),
     credentials: heldToSend(c.opts.agentId ?? "ts-agent"),
-    credentialRefs: c.credentialRefs ? c.credentialRefs() : undefined,
+    credentialRefs: refs,
   });
   const outcome = await postEvaluate(c.cfg, payload);
   // The held list counts as delivered only once a gateway gave a verdict on the call carrying it.

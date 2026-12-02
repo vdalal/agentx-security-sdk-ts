@@ -2,7 +2,7 @@
  * The gateway client: everything `agentxProtect` needs to ask the AgentX gateway about one call.
  *
  * THE PYTHON SDK IS THE SPEC. With a key, a TypeScript user gets the experience a Python user
- * gets from `@agentx_protect` (founder 2026-10-17): the same request to `POST /v1/evaluate`, the
+ * gets from `@agentx_protect`: the same request to `POST /v1/evaluate`, the
  * same environment variables and defaults, the same reading of every answer. Each piece below
  * names the Python it was ported from (`agentx_sdk/client.py`, `agentx_sdk/decorators.py`,
  * `agentx_sdk/envfile.py`), so a change there is a change to make here.
@@ -12,7 +12,7 @@
  *    decorator on main still drops list values from `args`; the gateway reads the complete call,
  *    which is where Python is going too.
  *  - There are no local checks to fall back on. The SDK is the free rung and the gateway is the
- *    product (founder 2026-10-16), so rules are not copied into this package. When the gateway
+ *    product, so rules are not copied into this package. When the gateway
  *    cannot answer, `AGENTX_FAIL_MODE` alone decides.
  */
 import * as fs from "fs";
@@ -298,8 +298,13 @@ export interface EvaluateRequest {
   budgetPoolId?: string;
   /** What set watch (`watchSource`), sent only while watching. */
   watchSource?: string;
-  /** Where this deployment runs (`AGENTX_ENVIRONMENT`), already checked by `callEnvironment`. */
+  /** Where this call lands, when it is one name (environments.ts `environmentFields`). */
   environment?: string;
+  /** Where the call lands as the map decided it (empty: a target the map does not name), the
+   * reason in words, and the declared `AGENTX_ENVIRONMENT` apart. Sent only when the map decided. */
+  environments?: string[];
+  environmentWhy?: string;
+  environmentDeclared?: string | null;
   /** The keys this agent holds, described without the key (credentials.ts), on its first call
    * and then at most every few minutes. */
   credentials?: unknown[];
@@ -347,6 +352,11 @@ export function buildPayload(req: EvaluateRequest): Record<string, unknown> {
   if (req.budgetPoolId) payload.budget_pool_id = String(req.budgetPoolId);
   // A team rule's number may differ per environment. Sent only when set.
   if (req.environment) payload.environment = req.environment;
+  if (req.environments) {
+    payload.environments = [...req.environments];
+    if (req.environmentWhy) payload.environment_why = req.environmentWhy.slice(0, 300);
+    payload.environment_declared = req.environmentDeclared ?? null;
+  }
   // Watch only: the gateway records these, never decides on them. Neither carries a key's value.
   if (req.credentials && req.credentials.length) payload.credentials = req.credentials;
   if (req.credentialRefs && req.credentialRefs.length) payload.credential_refs = req.credentialRefs;
@@ -607,7 +617,7 @@ export function stripControl(text: string): string {
 /**
  * The verdict's text fields, cleaned once as the answer is read: the rule's name, the challenge
  * and the safer way the model is handed, the receipt, the message. Everything after this reads
- * the cleaned copy, so no path prints, stores or hands on the raw text (founder 2026-10-17).
+ * the cleaned copy, so no path prints, stores or hands on the raw text.
  */
 export function cleanVerdict(body: Record<string, any>): Record<string, any> {
   const out: Record<string, any> = { ...body };

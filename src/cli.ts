@@ -13,6 +13,7 @@ import { markAuditReportRun } from "./pulse";
 import { readNovelty, advanceMark, renderNovelty, noveltyPath } from "./novelty";
 import { holds, HOLDS_COMMAND } from "./holds";
 import { evidence, EVIDENCE_COMMAND } from "./evidence";
+import { envCommand, ENV_COMMAND } from "./envCommand";
 import { sanitizeDetail } from "./gateway";
 
 const USAGE = `
@@ -32,6 +33,7 @@ With an AgentX key:
   ${HOLDS_COMMAND}               the calls your gateway is holding for a person
   ${HOLDS_COMMAND} approve|deny|dismiss <receipt>
   ${EVIDENCE_COMMAND}            the file your gateway hands a reviewer
+  ${ENV_COMMAND}                 where a call lands (prod, dev), for a rule kept to one
 `;
 
 export interface Io {
@@ -178,6 +180,7 @@ function requireCallsFailed(io: Io, file: string): number {
 export async function run(argv: string[], io: Io = defaultIo): Promise<number> {
   if (argv[0] === "holds") return holds(argv.slice(1), io);
   if (argv[0] === "evidence") return evidence(argv.slice(1), io);
+  if (argv[0] === "env") return envCommand(argv.slice(1), io);
   return main(argv, io);
 }
 

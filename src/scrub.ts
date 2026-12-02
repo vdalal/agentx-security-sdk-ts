@@ -12,8 +12,8 @@
  * long separator-delimited digit run can lose a 16-digit window from its middle. Python measured
  * the obvious fix and reverted it, because it stopped redacting real cards.
  *
- * WHAT IS REDACTED IS WHAT THE MODEL IS HANDED: THE RESULT'S JSON FORM (founder 2026-10-17, after
- * three review rounds each found a JavaScript result shape a walker over live objects missed: a
+ * WHAT IS REDACTED IS WHAT THE MODEL IS HANDED: THE RESULT'S JSON FORM (a walker over live
+ * objects kept missing JavaScript result shapes: a
  * class instance, a Map inside one, a `toJSON` on a plain object, a cycle). The result is written
  * out exactly as the model gets it (plain JSON.stringify) and Python's walk runs over that plain
  * data: the strings, down through lists and object values; never keys, never numbers (a ten-digit

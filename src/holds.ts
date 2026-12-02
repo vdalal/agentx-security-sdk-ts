@@ -177,7 +177,7 @@ export async function holds(args: string[], io: Io): Promise<number> {
     // No tool name = none was recorded, so "called a tool" would say more than the record does.
     const who = stripControl(String(r.agent_id || "an agent"));
     // "your team's rule", as the website's held card says it, not "Team rule team-3fa9...": the
-    // why below names the rule (founder's walk 2026-10-30; Python's `agentx holds` too).
+    // why below names the rule (Python's `agentx holds` too).
     const named = stripControl(String(r.policy_violated || "a rule"));
     const rule = /^team rule\b/i.test(named) ? "your team's rule" : named;
     if (r.tool_name) io.out(`   ${who} called ${stripControl(String(r.tool_name))}, held by ${rule}`);

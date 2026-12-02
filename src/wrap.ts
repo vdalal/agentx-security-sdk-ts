@@ -367,7 +367,7 @@ function record(name: string, args: unknown, description: string | undefined, op
   // wording. Creation of the ledger is the one event that happens exactly once, so it stays.
   //
   // The upgrading reader is covered in prose instead: both READMEs name this file and say to
-  // ignore it, and `published-surface.test.ts` reddens if either stops. Founder call 2026-09-09.
+  // ignore it, and `published-surface.test.ts` reddens if either stops.
   if (created && !session.ledgerNoticed) {
     session.ledgerNoticed = true;
     // NAMES BOTH FILES. The novelty mark sits beside the ledger, so a developer who followed this
@@ -404,7 +404,7 @@ function record(name: string, args: unknown, description: string | undefined, op
     // even in a repository, or which of several `.gitignore` files would apply. The two lines
     // above say exactly what we do know: which files we write and where. What to do about them
     // is the developer's call, and the READMEs cover the ordinary case in prose, where a wrong
-    // guess costs a sentence rather than a silently untracked file. Founder call 2026-09-08.
+    // guess costs a sentence rather than a silently untracked file.
   }
 }
 

@@ -273,7 +273,24 @@ Without it, each call sends an estimate from its own length, which never sees yo
 history or thinking, so it undercounts on every model. Agents that share one budget set the same
 `AGENTX_BUDGET_POOL_ID` (or `budgetPoolId` on the tool).
 `AGENTX_ENVIRONMENT` (such as `prod` or `dev`) says where the agent runs, for a team rule with a
-limit per environment.
+limit per environment or kept to one (`--only-in prod`). With a map in `.agentx/environments.json`,
+a call is labelled instead by whether the keys its tool's code uses are live or test, as the map
+lists them; when that disagrees with `AGENTX_ENVIRONMENT`, it is said once on stderr. A key mode
+the map does not name is checked as if it were in every environment: a rule kept to prod still
+applies. Write the map with:
+
+```bash
+npx @agentx-core/security-sdk env draft                     # the live and test keys here, with suggestions
+npx @agentx-core/security-sdk env set prod --key-mode live  # saves one entry
+npx @agentx-core/security-sdk env                           # the map, and where this process's keys land
+```
+
+Commit the file. The Python CLI's `agentx env` reads and writes the same one, and a teammate's
+Claude Code or Codex hook reads its Kubernetes contexts, Terraform workspaces and AWS accounts.
+`env set` takes those too (`--kube-context`, `--tf-workspace`, `--aws-account`, `--aws-profile`),
+so this package can write the whole map. Run it again to add more: it never replaces what is
+there. `env remove prod --key-mode live` takes one out, and `env remove prod` the whole
+environment.
 
 **On a server, wrap each request or conversation in `agentxSession`.** The gateway's loop and
 repeat checks look at one run at a time, and TypeScript cannot tell on its own where one user's
@@ -309,9 +326,25 @@ npx @agentx-core/security-sdk evidence                 # writes agentx-evidence-
 npx @agentx-core/security-sdk evidence --head <value>  # was the record rewritten since that file?
 ```
 
-An answer is sent with `AGENTX_ADMIN_KEY` from your own shell when your gateway has one, so the
-agent cannot approve its own call; one in the project's `.env` is refused, since the agent can
-read that file. The evidence file is built by the gateway (2026.10.30.2 or later): the rules it
+Who answers a held call depends on where your gateway runs:
+
+- **A gateway you run:** answer with the commands above: `holds` shows each held call's receipt,
+  which approve, deny and dismiss take. If your gateway has an admin key, set it as
+  `AGENTX_ADMIN_KEY` in your own shell, not the agent's, so the agent cannot approve its own call;
+  one in the project's `.env` is refused, since the agent can read that file. With one API key and
+  no admin key, that key answers, so your agent can approve its own call too, and a hold is a pause
+  for you, not a lock. A gateway that serves several teams (`AGENTX_API_KEYS`) and lists no admin
+  key for yours stops the call instead, since nobody can answer. The gateway can also post each
+  hold to Slack, or to any URL you set as `AGENTX_HOLD_WEBHOOK_URL`.
+- **Our hosted gateway:** your agent's key cannot answer. We email the address the key was issued
+  to; the email carries a 10-character code (if none could be made, it says how to get one) to
+  sign in with at
+  [agentx-core.com/app](https://agentx-core.com/app), where you answer. `holds` lists what is
+  waiting. Keep that inbox out of your agent's reach: an agent that can read it could sign in
+  itself. Starting with one key? On the Settings tab there you can let the key answer its own
+  held calls.
+
+The evidence file is built by the gateway (2026.10.30.2 or later): the rules it
 checked every call against and the calls it stopped or held, with notes on how to read each part.
 
 Different from the Python SDK, on purpose: a wrapped `execute` becomes async (asking the
