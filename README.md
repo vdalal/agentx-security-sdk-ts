@@ -11,10 +11,11 @@ npm install @agentx-core/security-sdk
 ```
 
 ```ts
+import { generateText } from "ai";
 import { agentxWatchAll } from "@agentx-core/security-sdk";
 
 const result = await generateText({
-  model,
+  model,                                                      // your model, as before
   tools: agentxWatchAll({ runSql, sendEmail, writeFile }),   // was: tools: { runSql, ... }
   prompt,
 });
@@ -62,22 +63,98 @@ Each call becomes one line in `.agentx-calls.jsonl` in the current folder:
 - a size band for an argument the tool itself named as an `amount` (only when a `currency`
   sits beside it) or a `count`: a power of ten, so 1,042.55 is recorded as 1,000,
 - a coarse surface such as DB, FS, HTTP, SHELL or CLOUD, read from the names only,
-- when, and which agent.
+- when, which agent, and which run (the `agentxSession`'s, or the process's),
+- what the tool returned, as its shape only: whether it succeeded, its size and its field names,
+- the turn the call served, and the model your code named for it, when your code marks turns with
+  `turn()` (below),
+- which of your team rules the agent was told, and when, when your code calls `rulesForAgent()`
+  inside `turn()` or a gateway stops a call by a team rule: each rule's id and a short code for its wording, never the
+  rule's text.
 
-**Never an argument value, a query, a payload, or a result.** There is no code path from a
-value to that file: the wrapper reduces a call to its shape before anything is written, and
+**Never an argument value, a query, a payload, or what a result holds, in this file.** (The run
+file below keeps argument values only if you set `AGENTX_KEEP_ARG_VALUES=1`.) There is no code path
+from a value to that file: the wrapper reduces a call to its shape before anything is written, and
 `test/wrap.test.ts` asserts the file holds no value from a call carrying a SQL statement, an
 email address and a dollar figure. This is exactly what the Python SDK's `agentx audit` keeps.
 
-The files are yours. There are two, side by side: `.agentx-calls.jsonl` is the record, and
-`.agentx-novelty.json` remembers what you had already seen, so the "what changed" block below
-means something. Add both to `.gitignore`; the wrapper names both, once, when it creates the
-record. The record keeps the last 30 days or 10,000 rows, and when it has trimmed, the report
-says the counts describe what was **kept**.
+The files are yours. `.agentx-calls.jsonl` is the record, and `.agentx-novelty.json` beside it
+remembers what you had already seen, so the "what changed" block below means something. With
+`turn()`, `.agentx-calls.jsonl.runs.jsonl` holds each request, the agent's reply and the calls made
+for it (below), and `.agentx-calls.jsonl.link-key` is the secret that run file's record links are
+hashed with. Add them to `.gitignore`: one `.agentx-calls.jsonl*` line covers all three, and the
+novelty file needs its own. The SDK names each one once, when it first writes it. The record keeps the last 30
+days or 10,000 rows, and when it has trimmed, the report says the counts describe what was
+**kept**.
+
+### Turns: which request each call served
+
+Mark each request and what the agent answered, around the agent (the agent itself never calls
+these):
+
+```ts
+import { turn } from "@agentx-core/security-sdk";
+
+await turn(message.text, async (t) => {
+  const answer = await runAgent(message.text);   // its wrapped tools' calls carry this turn
+  t.reply(answer);
+}, { by: "support inbox", model: "claude-sonnet-5-5" });
+```
+
+Every call made inside the function, in its async context, carries the turn on its row. The turn
+ends when the function returns or throws, whether or not it replied; `turn()` returns what the
+function returns. If it throws, the run file says the turn ended on an error, by the error's type
+only (`TimeoutError`), never its message, and the error reaches your code as before. The request
+and the reply go only to the run file above, on your machine; `t.reply(answer, { reasoning })`
+keeps the model's own summary of its reasoning there only with `AGENTX_KEEP_ARG_VALUES=1`. The
+record never holds the turn's `id`, which can be a ticket number or an address.
+
+### Checking the agent's work against your records
+
+The run file also holds each wrapped call made during a turn: its tool, its agent, its argument
+names, what `verify` found, the name of the error it threw, and a scrambled form of the id of the
+record it returned, made with the secret in `.agentx-calls.jsonl.link-key`: without that file it
+cannot be turned back into the id, and `agentx match` uses it to find the record in your export. With
+`AGENTX_KEEP_ARG_VALUES=1` set where the agent runs, it keeps the argument values and the returned
+ids too, with the Python SDK's rule: an argument named like a secret (`password`, `api_key`,
+`token` and the like) is kept as `[withheld]`, and a long value is cut at 1,000 characters.
+
+The Python SDK's `agentx match` reads this file (`pip install agentx-security-sdk`, 0.6.1 or newer).
+Run in the folder your agent ran in, it finds it without being told:
+
+```bash
+agentx match --from-sdk --records crm_history.csv
+```
+
+`--records` is what your system shows changed: a CRM's change history, a calendar export (`.ics`)
+or a Twilio message log. Without the values, a call is found on its record by the id its tool
+returned, and listed as unsure, since what it changed cannot be compared. Two options on the wrapped
+tool help it:
+
+- `effect: "books"` or `effect: "cancels"`: what the tool changes, so `agentx match` checks a
+  calendar against it.
+- `recordId: "ticket.id"`: the field of the result that holds the id of the record the tool made or
+  changed, when it is not the result's own `id`, `uuid` or `sid`.
+
+An option given to `agentxProtectAll` or `agentxWatchAll` goes to every tool in the map, so wrap
+the tool these describe on its own, beside the rest, and leave it out of the map:
+
+```ts
+const tools = {
+  ...agentxProtectAll({ lookUpCustomer, sendText }),
+  bookAppointment: agentxProtect(bookAppointment, { name: "bookAppointment", effect: "books" }),
+};
+```
+
+Three things are kept differently than the Python SDK keeps them, so `agentx match` can compare less:
+
+- A tool called with separate arguments, `execute(email, start)`, rather than one object: they have
+  no names, so none are kept. Pass one object, `execute({ email, start })`.
+- A whole number written `1.0` is kept as `1` (JavaScript does not tell them apart).
+- Binary data, and a `BigInt` too large for a number, are kept as `[withheld]`.
 
 ## What changed since you last looked
 
-Running `audit` a second time answers a different question from the first. Under the table it
+Running `audit` a second time answers a different question from the first. Above the table it
 prints what is new: a tool you have not seen before, a first call to your database or
 filesystem, an argument that got added or dropped, a bigger amount than any before, a busier
 day, a burst inside one minute, a first call at an hour you have not run at, a first weekend
@@ -201,6 +278,11 @@ AGENTX_API_KEY=agentx_sk_...                 # with no key, agentxProtect only r
 AGENTX_GATEWAY_URL=https://your-gateway      # default http://localhost:8000; also read from ./.env
 ```
 
+A free key, checked by our gateway: agentx-core.com/gateway gives you these two lines. Save them in
+your project's `.env`, add `.env` to your `.gitignore`, and start your agent with
+`node --env-file=.env` (Node 20.6 or later), so the key reaches its environment. A gateway you run
+has its own key.
+
 What each answer does, which is what the Python SDK does:
 
 - **Allowed:** the tool runs. When the gateway asks for personal data to be taken out of the
@@ -253,6 +335,30 @@ What each answer does, which is what the Python SDK does:
 - **A tool a team rule names changes:** the SDK says so once on stderr, so you can check the rule
   still fits. It reads `.agentx/team-rules.json` in your project, so a rule kept only on the
   gateway is not seen.
+
+**Tell your agent its team rules.** Put them in its instructions, so it knows them before its first
+call:
+
+```ts
+import { rulesForAgent, turn } from "@agentx-core/security-sdk";
+
+await turn(message.text, async (t) => {
+  const systemPrompt = YOUR_INSTRUCTIONS + "\n\n" + (await rulesForAgent());
+  t.reply(await runAgent(systemPrompt, message.text));
+});
+```
+
+Each rule is one line, in the same words as the Python SDK's `rules_for_agent()`: what needs a
+person, why, and the safe alternative when the rule names one (`agentx rule add ... --instead`),
+ending with the rule's id and version.
+With `AGENTX_API_KEY` set, these are the rules your gateway holds; otherwise the ones in
+`.agentx/team-rules.json`. With none, it gives `""`. When a person says no to a held call, the
+agent is told the rule's safe alternative too. Called inside `turn()`, it notes in your record which
+rules the agent was told.
+
+For a coding agent, the Python CLI writes the same lines into the file it reads:
+`agentx rule export --to CLAUDE.md` (or `AGENTS.md`), between two marker lines that a later export
+rewrites alone. This package has no `rule` command.
 
 **A retry can say which block it answers.** Put the block's receipt in the retry's arguments as
 `receipt_id`, as a Python caller passes `receipt_id=`. It is taken out before the tool runs, so
@@ -358,6 +464,8 @@ Your agent moves a contact to "customer" in your CRM. The API answers `ok`, noth
 the agent tells the sales team it's done. `verify` reads the record back after the tool has run:
 
 ```ts
+import { agentxProtect } from "@agentx-core/security-sdk";
+
 const updateContact = agentxProtect(updateContactTool, {
   name: "update_contact",
   verify: async (args, result) => (await crm.get(args.contactId)).stage === args.stage,

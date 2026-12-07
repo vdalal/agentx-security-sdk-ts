@@ -27,10 +27,12 @@ import {
   noVerdictWords, postEvaluate, resolveApiKey, resolveFailMode, resolveGatewayUrl, resolvePosture,
   sanitizeDetail, warnOnce, watchSource, HITL_POLL_INTERVAL_S, type GatewayConfig, type Posture,
 } from "./gateway";
-import { noteBlock, noteGateway, noteHold, noteWrapped, recordCall, refusePlainFunction, warnIfNotWrapped, type WatchableTool, type WatchOptions } from "./wrap";
+import { noteBlock, noteGateway, noteHold, noteReadBack, noteWrapped, observeResult, recordCall, refusePlainFunction, setSessionProvider, warnIfNotWrapped, type WatchableTool, type WatchOptions } from "./wrap";
 import { appendUnconfirmed } from "./ledger";
+import { errorName } from "./runs";
 import { AUDIT_COMMAND, HOLDS_COMMAND } from "./report";
 import { noteToolChange } from "./toolChanges";
+import { recordTeamRuleStop } from "./rulesForAgent";
 import { held, heldToSend, linker, markSent, refOf, type KeyUse } from "./credentials";
 import { environmentFields, failedDecision, forKeys } from "./environments";
 import { honouredTargets, pyList, scrubResult, unhonouredTargets } from "./scrub";
@@ -75,8 +77,28 @@ const DEFAULT_INSTRUCTION = "Your request has been blocked. Revise the action to
 
 /** The block string the model reads, character for character Python's `_format_block_payload`. */
 export function formatBlock(policy: string, receiptId: string, challenge: string, safePath?: string, instruction: string = DEFAULT_INSTRUCTION): string {
-  const safe = safePath ? ` Safe alternative: ${safePath}` : "";
+  // A blank one (an org override of only spaces) gives no label with nothing after it.
+  const safe = endSentence(safePath) ? ` Safe alternative: ${endSentence(safePath)}` : "";
   return `${BLOCK_PREFIX} | policy: '${policy}' | receipt_id: '${receiptId}' | Challenge/Constraint: ${challenge}${safe} System Instruction: ${instruction}`;
+}
+
+/**
+ * What the agent reads when its held call is denied or dismissed: `instruction`, then, when the rule names
+ * the safe way to do it (a team rule's `safe_alternative`, sent as `safe_path` on the hold), that alternative
+ * in the words a stop uses, ending with a full stop as the rule's line does. Python `_with_safe_alternative`.
+ */
+export function withSafeAlternative(instruction: string, safePath: unknown): string {
+  if (typeof safePath !== "string" || !endSentence(safePath)) return instruction;
+  return `${instruction} Safe alternative: ${endSentence(safePath)}`;
+}
+
+/**
+ * Python `_end_sentence`: spaces, tabs and line ends stripped (not `trim()`, which drops characters
+ * Python's `strip()` keeps), then a full stop unless it ends a sentence already; "" for none.
+ */
+export function endSentence(text: unknown): string {
+  const s = String(text ?? "").replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
+  return !s || ".!?".includes(s.slice(-1)) ? s : `${s}.`;
 }
 
 /** Whether a protected tool's result is an AgentX block rather than the tool's own answer (Python `is_block`). */
@@ -224,12 +246,12 @@ function takeReceipt(args: unknown): { args: unknown; receiptId?: string } {
   return { args: rest, receiptId: value };
 }
 
+// Every line a wrapped call prints goes to stderr, like Python's: it runs inside the developer's
+// own process, whose stdout may be a stdio MCP server's JSON-RPC stream or piped data, and a line
+// there made an MCP client drop the session. stderr reaches the same terminal. The CLI (cli.ts)
+// keeps stdout for its own screens.
 function out(line: string): void {
-  try {
-    process.stdout.write(line + "\n");
-  } catch {
-    /* a closed stdout is not our problem to raise */
-  }
+  err(line);
 }
 function err(line: string): void {
   try {
@@ -311,6 +333,16 @@ function currentTrace(): string {
     "[AgentX] Calls outside agentxSession share one run for this whole process, so your gateway's loop and repeat checks see them together. Right for a script. On a server, wrap each request: agentxSession(async () => { ... }).");
   return processTrace;
 }
+
+// The ledger's `session` on each call row: the run this call is made in, read without the "one run
+// for the whole process" line (that line is about the gateway's checks, and a watched call never
+// reaches the gateway).
+setSessionProvider(() => {
+  const have = traces.getStore();
+  if (have) return have.trace;
+  if (!processTrace) processTrace = newId();
+  return processTrace;
+});
 
 /** Start a new run: inside `agentxSession`, for that session; outside one, for the process (Python `start_secure_session`). Returns the id. */
 export function startSecureSession(): string {
@@ -451,12 +483,15 @@ interface CallContext {
   toolCallId?: unknown;
   /** The held keys this tool's own code links it to (credentials.ts), read once per tool. */
   credentialRefs?: () => unknown[] | undefined;
+  /** This call's ledger row, once written, so `run` notes the result against it. */
+  row?: { cid?: string };
 }
 
 function record(c: CallContext, status: string, policy?: string): void {
   try {
-    recordCall(c.name, c.args, c.description, c.opts, { status, policy, posture: c.posture },
+    const cid = recordCall(c.name, c.args, c.description, c.opts, { status, policy, posture: c.posture },
       c.credentialRefs as (() => KeyUse[] | undefined) | undefined);
+    if (c.row) c.row.cid = cid;
   } catch {
     /* a ledger problem is never a tool problem */
   }
@@ -587,12 +622,12 @@ async function onHold(c: CallContext, body: Record<string, any>): Promise<unknow
       if (status === "DENIED") {
         out("\n❌ [AgentX SDK] The held call was denied.");
         notApproved();
-        return pyJson({ error: "AgentX Human Override Denied", instruction: "This action was denied while it was held. Do not retry it: find an alternative path or fail the task." });
+        return pyJson({ error: "AgentX Human Override Denied", instruction: withSafeAlternative("This action was denied while it was held. Do not retry it: find an alternative path or fail the task.", body.safe_path) });
       }
       if (status === "DISMISSED") {
         out("\n🗂️ [AgentX SDK] The held call was dismissed without being approved.");
         notApproved();
-        return pyJson({ error: "AgentX Human Escalation Dismissed", instruction: "This held action was dismissed without being approved. Treat it as not approved: find an alternative path or fail the task." });
+        return pyJson({ error: "AgentX Human Escalation Dismissed", instruction: withSafeAlternative("This held action was dismissed without being approved. Treat it as not approved: find an alternative path or fail the task.", body.safe_path) });
       }
       // REPLACED, as the Python SDK: the same payment was sent again while this one waited, and the
       // gateway moved the hold to the newer call, so one approval pays once.
@@ -716,6 +751,8 @@ async function decide(c: CallContext): Promise<unknown> {
       return c.run();
     }
     record(c, "CHALLENGED", policy);
+    // A team rule's stop puts the rule's reason in front of the agent: the record of what it was told.
+    recordTeamRuleStop(body);
     // The pulse's block count is the gateway's rule blocks only, as Python's `intercepts` is.
     noteBlock();
     out(`🛑 [AgentX SDK] Stopped '${c.name}': ${policy} (your gateway).`);
@@ -767,7 +804,8 @@ async function decide(c: CallContext): Promise<unknown> {
     const honoured = honouredTargets(asked);
     const unhonoured = unhonouredTargets(asked);
     // The names are printed cleaned; `asked` itself is left as it is, so redaction still finds them.
-    if (honoured.length) out(`🧹 [AgentX SDK] Local DLP Active. Scrubbing ${pyList(honoured.map(stripControl))} from output...`);
+    // stderr, as the line beside it: stdout may be a protocol stream (a stdio MCP server).
+    if (honoured.length) err(`🧹 [AgentX SDK] Local DLP Active. Scrubbing ${pyList(honoured.map(stripControl))} from output...`);
     if (unhonoured.length) err(`⚠️  [AgentX SDK] Asked to scrub ${pyList(unhonoured.map(stripControl))}, which this build cannot redact. Those values were NOT removed.`);
     const done = scrubResult(await runAllowed(c), asked);
     // Said, never implied by the line above: part of the result could not be read, so it was not cleaned.
@@ -797,8 +835,9 @@ async function decide(c: CallContext): Promise<unknown> {
  * otherwise the message for the model, having told the person and written the row. An error's text
  * can quote the developer's own code, so it is printed and reaches neither the model nor the ledger.
  */
-async function readBack(name: string, opts: ProtectOptions, args: unknown, result: unknown): Promise<unknown> {
+async function readBack(name: string, opts: ProtectOptions, args: unknown, result: unknown, said?: (word: "confirmed" | "not_confirmed" | "could_not_check") => void): Promise<unknown> {
   const notConfirmed = (reason: "not_confirmed" | "could_not_check", why?: string): string => {
+    said?.(reason);
     if (reason === "could_not_check") {
       err(`⚠️  [AgentX SDK] '${name}' ran, but its verify check could not run: ${why}. The caller was told the result is unknown.`);
     } else {
@@ -826,12 +865,16 @@ async function readBack(name: string, opts: ProtectOptions, args: unknown, resul
   try {
     answer = await (opts.verify as NonNullable<ProtectOptions["verify"]>)(args, result);
   } catch (e) {
-    const text = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+    // Named as a tool's error is (runs.ts errorName), as Python's `_verify_error` names it.
+    const text = e instanceof Error ? `${errorName(e)}: ${e.message}` : String(e);
     return notConfirmed("could_not_check", sanitizeDetail(text) || "an error");
   }
   // Only exactly true confirms. A forgotten `return` is undefined, and a record returned instead
   // of a comparison is truthy either way, so neither may read as confirmed.
-  if (answer === true) return result;
+  if (answer === true) {
+    said?.("confirmed");
+    return result;
+  }
   if (answer === false) return notConfirmed("not_confirmed");
   return notConfirmed("not_confirmed", `verify returned ${answer === null ? "null" : typeof answer}, not true or false`);
 }
@@ -869,13 +912,26 @@ export function agentxProtect<T extends WatchableTool>(tool: T, opts: ProtectOpt
     const toolArgs = taken.receiptId ? [taken.args, ...callArgs.slice(1)] : callArgs;
     // Wrapped HERE, not in `runAllowed`: this is the one thing every path that runs the tool calls,
     // and watching, no key and an unanswered gateway all run it without going through `runAllowed`.
+    // The result is noted against the call's row (`row.cid`, set when the row is written), before
+    // any read-back: its shape is what the tool returned.
+    const row: { cid?: string } = {};
+    const call = () => observeResult(row.cid, () => original.apply(self, toolArgs), { readBack: opts.verify !== undefined });
     const run: Run = opts.verify
-      ? async () => readBack(name, opts, toolArgs[0], await original.apply(self, toolArgs))
-      : async () => original.apply(self, toolArgs);
+      ? async () => {
+        const result = await call();
+        // What the check found goes on the call's run-file line (runs.ts); a check that threw could not check.
+        let word: "confirmed" | "not_confirmed" | "could_not_check" = "could_not_check";
+        try {
+          return await readBack(name, opts, toolArgs[0], result, (w) => { word = w; });
+        } finally {
+          noteReadBack(row.cid, word);
+        }
+      }
+      : async () => call();
     if (!key) {
       // No key: there is no gateway to ask. Record and run, as `agentxWatch` does.
       try {
-        recordCall(name, callArgs[0], description, opts, undefined, credentialRefs);
+        row.cid = recordCall(name, callArgs[0], description, opts, undefined, credentialRefs);
       } catch {
         /* a ledger problem is never a tool problem */
       }
@@ -890,6 +946,7 @@ export function agentxProtect<T extends WatchableTool>(tool: T, opts: ProtectOpt
       receiptId: taken.receiptId,
       toolCallId: callArgs[1] && typeof callArgs[1] === "object" ? (callArgs[1] as { toolCallId?: unknown }).toolCallId : undefined,
       credentialRefs,
+      row,
     };
     return decide(c);
   };

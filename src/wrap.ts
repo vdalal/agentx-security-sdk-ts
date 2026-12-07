@@ -14,11 +14,12 @@
  * different wrapper over the same record, not a rewrite.
  */
 import { callShape, type Action } from "./shape";
-import { appendCall, appendKeys, appendRoster, ledgerPath, readLedger, trimLedger, type CallRow } from "./ledger";
+import { appendCall, appendKeys, appendResult, appendRoster, ledgerPath, readLedger, trimLedger, type CallRow, type ResultShape } from "./ledger";
+import { beginCall, callRaised, callReadBack, callReturned, callStarted, currentModel, currentRun, setTraceProvider, type Effect, type PendingCall, type ReadBack } from "./runs";
 import { readNovelty, advanceMark, sessionNoveltyLine, noveltyPath } from "./novelty";
 import * as pulse from "./pulse";
 import { callEnvironment, resolveApiKey, resolvePosture } from "./gateway";
-import { AUDIT_COMMAND, plural } from "./report";
+import { AUDIT_COMMAND, DID_NOT_RUN, plural } from "./report";
 import { noteToolChange } from "./toolChanges";
 import { held, linker, type KeyUse } from "./credentials";
 
@@ -69,6 +70,17 @@ export interface WatchOptions {
   agentId?: string;
   /** The closed action vocabulary the rest of the product uses. Fills the SURFACE column when the names leave it blank. */
   action?: Action;
+  /**
+   * What the tool changes, for `agentx match`: "books" or "cancels" (Python `effect=`). Written on
+   * the call's line in the run file; any other value is left off.
+   */
+  effect?: Effect;
+  /**
+   * The field of what the tool returns that holds the id of the record it made or changed, such as
+   * "id" or "ticket.id" (Python `record_id=`). Unset, the result's own `id`, `uuid` or `sid` is read.
+   * The run file keeps a keyed hash of that id, never the id, unless values are kept.
+   */
+  recordId?: string;
 }
 
 const session = {
@@ -289,6 +301,9 @@ async function onBeforeExit(): Promise<void> {
 }
 
 function onExit(): void {
+  // Result lines still waiting for their turn of the event loop: a script that calls a tool and
+  // then process.exit() never reaches it, so they are written here, at once.
+  drainResults();
   writeRoster();
   printReport();
   if (!session.ending) {
@@ -324,9 +339,10 @@ export function noteWrapped(name: string): void {
 
 /**
  * Count and record one call. `agentxWatch` calls it for every call; `agentxProtect` calls it with
- * the gateway's verdict. Throws only what the ledger write throws; callers swallow it.
+ * the gateway's verdict. A ledger write that fails is swallowed here, and the call's id still comes
+ * back, so its line in the run file is written.
  */
-export function recordCall(name: string, args: unknown, description: string | undefined, opts: WatchOptions, verdict?: CallVerdict, links?: () => KeyUse[] | undefined): void {
+export function recordCall(name: string, args: unknown, description: string | undefined, opts: WatchOptions, verdict?: CallVerdict, links?: () => KeyUse[] | undefined): string {
   installHooks();
   session.totalCalls += 1;
   session.toolNames.add(name);
@@ -335,13 +351,168 @@ export function recordCall(name: string, args: unknown, description: string | un
     session.auditCalls += 1;
     session.auditTools.add(name);
   }
-  record(name, args, description, opts, verdict, links);
+  // The call's id is made here, not by the ledger write, so the call's line in the run file does
+  // not depend on the ledger: a ledger that cannot be written (read-only, held by another process)
+  // must not leave a task's reply with no call behind it (code review, feat/ts-evidence).
+  const cid = newCallId();
+  // The call's line in the run file (runs.ts), started now with the arguments as the call had
+  // them, and written once the tool has run (`observeResult`). Only for a call that runs: one the
+  // gateway stopped, refused, halted or held gets none, and so takes no place in the queue below.
+  if (!verdict || !DID_NOT_RUN.has(verdict.status)) {
+    try {
+      const pending = beginCall(name, args, { agent: opts.agentId, effect: opts.effect, recordId: opts.recordId, trace: sessionOf() });
+      if (pending) {
+        pendingCalls.set(cid, pending);
+        if (pendingCalls.size > MAX_PENDING_CALLS) pendingCalls.delete(pendingCalls.keys().next().value as string);
+      }
+    } catch {
+      /* the run file is never a tool problem */
+    }
+  }
+  try {
+    record(name, args, description, opts, verdict, links, cid);
+  } catch {
+    /* a ledger problem is never a tool problem; the run file still gets the call's line */
+  }
+  return cid;
 }
 
-function record(name: string, args: unknown, description: string | undefined, opts: WatchOptions, verdict?: CallVerdict, links?: () => KeyUse[] | undefined): void {
+
+// Call lines waiting for their tool to run, by ledger row. A call the gateway stopped never runs,
+// so its entry is never taken: the oldest go past this many.
+const pendingCalls = new Map<string, PendingCall>();
+const MAX_PENDING_CALLS = 4096;
+
+/** protect.ts's hook: what the tool's `verify` found, for the call's line. Never throws. */
+export function noteReadBack(cid: string | undefined, word: ReadBack): void {
+  if (!cid) return;
+  const pending = pendingCalls.get(cid);
+  pendingCalls.delete(cid);
+  try {
+    callReadBack(pending, word);
+  } catch {
+    /* the run file is never a tool problem */
+  }
+}
+
+// The run a call is made in (protect.ts owns the trace; it registers this at load, so this module
+// does not import it back). Absent when only this module is loaded.
+let sessionOf: () => string | undefined = () => undefined;
+/** protect.ts's hook: the current run's id, read without its one-time "one run per process" line. */
+export function setSessionProvider(fn: () => string | undefined): void {
+  sessionOf = fn;
+  setTraceProvider(fn);
+}
+
+function newCallId(): string {
+  const g = globalThis as { crypto?: { randomUUID?: () => string } };
+  const id = g.crypto?.randomUUID ? g.crypto.randomUUID() : `${Date.now().toString(16)}${Math.random().toString(16).slice(2)}`;
+  return id.replace(/-/g, "").slice(0, 16);
+}
+
+/** At most this many of a result's top-level field names are kept (Python `RESULT_FIELDS_MAX`). */
+const RESULT_FIELDS_MAX = 20;
+
+/** What a call returned, reduced to its shape (Python `_hook_note.result_shape`). Never the result itself. */
+export function resultShape(value: unknown, ok: boolean): ResultShape {
+  let text: string;
+  if (typeof value === "string") text = value;
+  else {
+    try {
+      text = JSON.stringify(value) ?? String(value);
+    } catch {
+      text = String(value);
+    }
+  }
+  const shape: ResultShape = { ok, size: text.length, fields: [] };
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    // Only a key shaped like a field name is kept (Python `_hook_note.field_names`): a map keyed by
+    // its data (an email, a ticket's key PROJ-123, an order number) would put that data in the
+    // record. The rest are counted.
+    const keys = Object.keys(value as object);
+    const named = keys.filter((k) => /^[A-Za-z_][A-Za-z0-9_]{0,39}$/.test(k) && !/\d{3}/.test(k));
+    shape.fields = named.sort().slice(0, RESULT_FIELDS_MAX);
+    if (keys.length > named.length) shape.otherFields = keys.length - named.length;
+  }
+  return shape;
+}
+
+const pendingResults: (() => void)[] = [];
+
+function drainResults(): void {
+  while (pendingResults.length) pendingResults.shift()!();
+}
+
+function noteResult(cid: string | undefined, value: unknown, ok: boolean): void {
+  if (!cid) return;
+  const write = () => {
+    try {
+      appendResult({ k: "result", ts: Date.now(), cid, ...resultShape(ok ? value : (value instanceof Error ? value.message : value), ok) });
+    } catch {
+      /* a ledger problem, or a result changed while it is read, is never a tool problem */
+    }
+  };
+  // On the next turn of the event loop, not in the tool's return: the shape reads the whole result
+  // (`JSON.stringify` for its size), and the caller should not wait for that. Queued, so an exit
+  // before that turn still writes it (`onExit`).
+  if (typeof setImmediate !== "function") return write();
+  pendingResults.push(write);
+  setImmediate(drainResults);
+}
+
+/**
+ * Run the tool and note what it returned against its row `cid`: a value or a promise's value as
+ * ok, a throw or a rejection as an error. What the caller gets back is untouched: the same value,
+ * the same promise, the same error.
+ */
+export function observeResult<R>(cid: string | undefined, run: () => R, opts: { readBack?: boolean } = {}): R {
+  // The call's run-file line (runs.ts), if it has one: stamped now, as the tool starts. With a
+  // `verify` it stays here until `noteReadBack` says what the check found.
+  let pending: PendingCall | undefined;
+  if (cid) {
+    pending = pendingCalls.get(cid);
+    if (pending && opts.readBack) pending.awaitsReadBack = true;
+    else pendingCalls.delete(cid);
+    callStarted(pending);
+  }
+  const raised = (err: unknown) => {
+    if (cid) pendingCalls.delete(cid);
+    try { callRaised(pending, err); } catch { /* never a tool problem */ }
+  };
+  const returned = (v: unknown, seen: boolean) => {
+    try { callReturned(pending, v, seen); } catch { /* never a tool problem */ }
+  };
+  let out: R;
+  try {
+    out = run();
+  } catch (err) {
+    noteResult(cid, err, false);
+    raised(err);
+    throw err;
+  }
+  if (out !== null && typeof out === "object" && Object.getPrototypeOf(out) === Promise.prototype) {
+    // A plain promise runs once whoever listens, so a second listener costs nothing. Not a
+    // subclass: a lazy one (p-lazy) starts its work on its first `.then`.
+    (out as unknown as Promise<unknown>).then((v) => { noteResult(cid, v, true); returned(v, true); }, (e) => { noteResult(cid, e, false); raised(e); });
+  } else if (out && typeof (out as { then?: unknown }).then === "function") {
+    // Any other thenable is left alone: a query builder (Supabase, Knex, a Mongoose Query) runs its
+    // query each time `.then` is called, so listening here would send it twice. No shape for it,
+    // and its line names no record.
+    returned(undefined, false);
+  } else {
+    noteResult(cid, out, true);
+    returned(out, true);
+  }
+  return out;
+}
+
+function record(name: string, args: unknown, description: string | undefined, opts: WatchOptions, verdict: CallVerdict | undefined, links: (() => KeyUse[] | undefined) | undefined, cid: string): string {
   // REDUCE FIRST. Only the shape exists past this line; there is no variable holding a value
   // for the ledger writer to reach.
   const shape = callShape(name, args, description, opts.action);
+  const trace = sessionOf();
+  const turn = currentRun();
+  const model = currentModel();
   const row: CallRow = {
     k: "call",
     ts: Date.now(),
@@ -352,6 +523,10 @@ function record(name: string, args: unknown, description: string | undefined, op
     quantity: shape.quantity,
     agent: opts.agentId ?? "",
     ...(verdict ? { status: verdict.status, ...(verdict.policy ? { policy: verdict.policy } : {}), ...(verdict.posture ? { posture: verdict.posture } : {}) } : {}),
+    cid,
+    ...(trace ? { trace } : {}),
+    ...(turn ? { turn } : {}),
+    ...(model ? { model } : {}),
   };
   const file = ledgerPath();
   const { created } = appendCall(row, file);
@@ -406,6 +581,7 @@ function record(name: string, args: unknown, description: string | undefined, op
     // is the developer's call, and the READMEs cover the ordinary case in prose, where a wrong
     // guess costs a sentence rather than a silently untracked file.
   }
+  return cid;
 }
 
 /**
@@ -484,12 +660,13 @@ export function agentxWatch<T extends WatchableTool>(tool: T, opts: WatchOptions
   const links = linker(original);
   const description = typeof tool.description === "string" ? tool.description : undefined;
   const execute = function (this: unknown, ...callArgs: any[]) {
+    let cid: string | undefined;
     try {
-      recordCall(name, callArgs[0], description, opts, undefined, links);
+      cid = recordCall(name, callArgs[0], description, opts, undefined, links);
     } catch {
       /* a ledger problem is never a tool problem */
     }
-    return original.apply(this, callArgs);
+    return observeResult(cid, () => original.apply(this, callArgs));
   };
   // The copy keeps the tool's prototype and every own property, so a class-based tool whose
   // `execute` calls `this.query(...)` still finds it: the SDK invokes `wrapped.execute`, so

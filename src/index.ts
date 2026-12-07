@@ -6,3 +6,7 @@ export {
   AgentXCircuitBreakerTripped,
 } from "./protect";
 export type { ProtectOptions, BlockDetails } from "./protect";
+export { turn, Turn } from "./runs";
+export type { TurnOptions, ReplyOptions } from "./runs";
+export { rulesForAgent } from "./rulesForAgent";
+export type { RulesForAgentOptions } from "./rulesForAgent";

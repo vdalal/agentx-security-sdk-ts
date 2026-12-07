@@ -15,6 +15,7 @@ import {
 } from "./gateway";
 import { wrapWords } from "./protect";
 import { HOLDS_COMMAND, plural, zonePhrase } from "./report";
+import { ruleSafeAlternatives } from "./rulesForAgent";
 
 export { HOLDS_COMMAND };
 const RULE = "=".repeat(75);
@@ -37,6 +38,13 @@ function when(v: unknown): string {
   if (Number.isNaN(d.getTime())) return sanitizeDetail(String(v ?? ""));
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** The team rule id that held `row`: its `policy_id`, else the "Team rule <id>" name (Python `_hold_rule_id`). */
+function holdRuleId(row: Record<string, unknown>): string | null {
+  if (typeof row.policy_id === "string" && row.policy_id.startsWith("team-")) return row.policy_id;
+  const m = /^team rule (team-\S+)/i.exec(String(row.policy_violated ?? ""));
+  return m ? m[1] : null;
 }
 
 function incidentsOf(a: CommandAnswer): Record<string, unknown>[] | null {
@@ -171,6 +179,8 @@ export async function holds(args: string[], io: Io): Promise<number> {
     io.out(RULE);
     return 0;
   }
+  // The safe alternative of each team rule that held a row, read only when one did.
+  const alts = rows.some((r) => holdRuleId(r)) ? await ruleSafeAlternatives(address, key) : new Map<string, string>();
   io.out(`\n⏸️  ${plural(rows.length, "call")} waiting for your answer, newest first${zonePhrase()}:`);
   for (const r of rows) {
     io.out(`\n   ${stripControl(String(r.receipt_id))}   ${when(r.created_at)}`);
@@ -187,6 +197,14 @@ export async function holds(args: string[], io: Io): Promise<number> {
     // which can be a token (review).
     const why = sanitizeDetail(String(r.challenge_issued || ""), 700);
     for (const line of wrapWords(why, 68)) io.out(`     ${line}`);
+    // What the agent reads if the call is denied or dismissed, so the person deciding sees it too.
+    const alt = alts.get(holdRuleId(r) ?? "");
+    if (alt) {
+      // Ending as the agent reads it (Python `_sentence_end`): with a full stop.
+      const shown = sanitizeDetail(alt, 300);
+      const ended = ".!?".includes(shown.slice(-1)) ? shown : `${shown}.`;
+      for (const line of wrapWords(`Safe alternative: ${ended}`, 68)) io.out(`     ${line}`);
+    }
   }
   io.out(`\n   ▶ ${HOLDS_COMMAND} approve|deny <receipt>`);
   io.out(RULE);

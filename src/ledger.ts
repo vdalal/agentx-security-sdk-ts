@@ -39,6 +39,39 @@ export interface CallRow {
   /** The rule a stopped or would-be-stopped call matched, as the gateway named it. For REFUSED and HALTED, why it did not run. */
   policy?: string;
   posture?: "audit" | "enforce";
+  /** This call's id, random, so its result line (`ResultRow`) finds it. Absent on rows written before it existed. */
+  cid?: string;
+  /**
+   * The run this call was made in: the `agentxSession`'s trace, or the process's (the Python
+   * ledger's `session_id`). Named `trace`: a roster row's `session` is the wrapping process, and the
+   * run file's `run` is a task's run, which is this row's `turn`.
+   */
+  trace?: string;
+  /** The turn: the run id `turn()` made, absent with no turn running (the Python ledger's `turn_id`). */
+  turn?: string;
+  /** The model the running turn named (`turn(..., fn, { model })`). */
+  model?: string;
+  /** What the tool returned, as its shape only: merged in from its result line by the reader. */
+  result?: ResultShape;
+}
+
+/** What a call returned, reduced to its shape: success or error, its size in characters, and an object's top-level field names. Never the result itself. */
+export interface ResultShape {
+  ok: boolean;
+  size: number;
+  fields: string[];
+  /** How many top-level keys were not shaped like a field name (data used as a key), so not named. */
+  otherFields?: number;
+}
+
+/**
+ * A call's result shape, written after the tool returns (its call row is written before it runs).
+ * Joined to its call by `cid`; a reader that knows nothing of this kind skips it.
+ */
+export interface ResultRow extends ResultShape {
+  k: "result";
+  ts: number;
+  cid: string;
 }
 
 interface TrimRow {
@@ -100,7 +133,47 @@ export interface LinksRow {
   uses: KeyUse[];
 }
 
-type Row = CallRow | TrimRow | RosterRow | UnconfirmedRow | HeldRow | LinksRow;
+/**
+ * Team rules put in front of the agent (the Python ledger's `rule_exposure`): by `rulesForAgent()`, or in
+ * the text of a gateway stop. Ids and versions only, never a rule's words. A reader that knows nothing
+ * of this kind skips it. Trimmed with the calls, by the same days and rows.
+ */
+export interface ToldRow {
+  k: "told";
+  ts: number;
+  /** "system_prompt" (handed to the code by `rulesForAgent()`) or "stop" (in a stop's text). */
+  route: "system_prompt" | "stop";
+  /** "exact": AgentX put the text in front of the agent, or handed it to the code that does. */
+  how: "exact";
+  rules: { id: string; ver?: string }[];
+  trace?: string;
+  turn?: string;
+}
+
+type Row = CallRow | TrimRow | RosterRow | UnconfirmedRow | HeldRow | LinksRow | ResultRow | ToldRow;
+
+// "Told" lines written before this process's first call wait here: `rulesForAgent()` usually runs before
+// the agent's first call, and a ledger created by it would hide the first-run notice, which keys on the
+// call that creates the file (`appendCall`'s `created`).
+let pendingTold: ToldRow[] = [];
+
+/** Write a "told" line, or keep it for the first call when the ledger does not exist yet. Never throws. */
+export function appendTold(row: ToldRow, file: string = ledgerPath()): void {
+  try {
+    if (!fs.existsSync(file)) {
+      pendingTold.push(row);
+      return;
+    }
+    fs.appendFileSync(file, JSON.stringify(row) + "\n", "utf8");
+  } catch {
+    /* the record of what was told is never worth a failed agent */
+  }
+}
+
+/** TEST ONLY. */
+export function __pendingToldForTests(): ToldRow[] {
+  return pendingTold;
+}
 
 /** Where the ledger lives. `AGENTX_TS_LEDGER_PATH` moves it (tests, and a shared folder). */
 export function ledgerPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -110,8 +183,20 @@ export function ledgerPath(env: NodeJS.ProcessEnv = process.env): string {
 /** Append one call. Returns whether this write CREATED the file (the first-run notice keys on it). */
 export function appendCall(row: CallRow, file: string = ledgerPath()): { created: boolean } {
   const created = !fs.existsSync(file);
-  fs.appendFileSync(file, JSON.stringify(row) + "\n", "utf8");
+  const told = pendingTold;
+  pendingTold = [];
+  fs.appendFileSync(file, [...told, row].map((r) => JSON.stringify(r) + "\n").join(""), "utf8");
   return { created };
+}
+
+/** Append a call's result shape. Never creates the file (its call row did), never throws. */
+export function appendResult(row: ResultRow, file: string = ledgerPath()): void {
+  try {
+    if (!fs.existsSync(file)) return;
+    fs.appendFileSync(file, JSON.stringify(row) + "\n", "utf8");
+  } catch {
+    /* a ledger problem is never a tool problem */
+  }
 }
 
 /** Append one unconfirmed call. Throws what the write throws; the caller swallows it. */
@@ -157,6 +242,8 @@ export interface LedgerRead {
   held: HeldRow[];
   /** The newest links row per agent and tool. */
   links: LinksRow[];
+  /** What the agent was told, oldest first. Never counted in `rows`. */
+  told: ToldRow[];
   coversAll: boolean;
   /** Epoch ms of the oldest kept row, or null. */
   windowStart: number | null;
@@ -165,12 +252,14 @@ export interface LedgerRead {
   cleanEnd: boolean;
 }
 
-function parseLines(text: string): { rows: CallRow[]; dropped: number; rosters: RosterRow[]; unconfirmed: UnconfirmedRow[]; held: HeldRow[]; links: LinksRow[] } {
+function parseLines(text: string): { rows: CallRow[]; dropped: number; rosters: RosterRow[]; unconfirmed: UnconfirmedRow[]; held: HeldRow[]; links: LinksRow[]; told: ToldRow[] } {
   const rows: CallRow[] = [];
   const rosters: RosterRow[] = [];
   const unconfirmed: UnconfirmedRow[] = [];
+  const told: ToldRow[] = [];
   const heldBy = new Map<string, HeldRow>();
   const linksBy = new Map<string, LinksRow>();
+  const results = new Map<string, ResultShape>();
   let dropped = 0;
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
@@ -197,6 +286,22 @@ function parseLines(text: string): { rows: CallRow[]; dropped: number; rosters: 
       const prev = linksBy.get(key);
       const uses = r.uses.filter(isUseItem);
       if ((uses.length || !r.uses.length) && (!prev || (r.ts ?? 0) >= prev.ts)) linksBy.set(key, { ...(r as LinksRow), uses });
+    } else if (r && r.k === "result" && typeof r.cid === "string" && typeof r.ok === "boolean") {
+      // The first result for a call stands: a call returns once.
+      if (!results.has(r.cid)) results.set(r.cid, resultShape(r));
+    } else if (r && r.k === "told" && typeof r.ts === "number" && Array.isArray(r.rules)
+      && (r.route === "system_prompt" || r.route === "stop")) {
+      const rules = (r.rules as unknown[])
+        .map((x) => x as { id?: unknown; ver?: unknown } | null)
+        .filter((x) => !!x && typeof x === "object" && typeof x.id === "string")
+        .map((x) => ({ id: String(x!.id), ...(typeof x!.ver === "string" ? { ver: x!.ver } : {}) }));
+      if (rules.length) {
+        told.push({
+          k: "told", ts: r.ts, route: r.route, how: "exact", rules,
+          ...(typeof r.trace === "string" && r.trace ? { trace: r.trace } : {}),
+          ...(typeof r.turn === "string" && r.turn ? { turn: r.turn } : {}),
+        });
+      }
     } else if (r && r.k === "unconfirmed" && typeof r.tool === "string" && typeof r.ts === "number") {
       unconfirmed.push({ k: "unconfirmed", ts: r.ts, tool: r.tool, agent: typeof r.agent === "string" ? r.agent : "", reason: String(r.reason ?? "") });
     } else if (r && r.k === "call" && typeof r.tool === "string" && typeof r.ts === "number") {
@@ -212,10 +317,28 @@ function parseLines(text: string): { rows: CallRow[]; dropped: number; rosters: 
         ...(typeof r.status === "string" ? { status: r.status } : {}),
         ...(typeof r.policy === "string" ? { policy: r.policy } : {}),
         ...(r.posture === "audit" || r.posture === "enforce" ? { posture: r.posture } : {}),
+        ...(typeof r.cid === "string" && r.cid ? { cid: r.cid } : {}),
+        ...(typeof r.trace === "string" && r.trace ? { trace: r.trace } : {}),
+        ...(typeof r.turn === "string" && r.turn ? { turn: r.turn } : {}),
+        ...(typeof r.model === "string" && r.model ? { model: r.model } : {}),
+        // A trimmed ledger carries the result inside its call row.
+        ...(r.result && typeof r.result === "object" && typeof r.result.ok === "boolean" ? { result: resultShape(r.result) } : {}),
       });
     }
   }
-  return { rows, dropped, rosters, unconfirmed, held: [...heldBy.values()], links: [...linksBy.values()] };
+  for (const row of rows) {
+    if (!row.result && row.cid && results.has(row.cid)) row.result = results.get(row.cid);
+  }
+  return { rows, dropped, rosters, unconfirmed, held: [...heldBy.values()], links: [...linksBy.values()], told };
+}
+
+function resultShape(r: Partial<ResultShape>): ResultShape {
+  return {
+    ok: r.ok === true,
+    size: typeof r.size === "number" && Number.isFinite(r.size) ? r.size : 0,
+    fields: Array.isArray(r.fields) ? r.fields.map(String) : [],
+    ...(typeof r.otherFields === "number" && r.otherFields > 0 ? { otherFields: r.otherFields } : {}),
+  };
 }
 
 /**
@@ -248,7 +371,7 @@ function isUseItem(u: unknown): u is KeyUse {
 
 export function readLedger(file: string = ledgerPath()): LedgerRead {
   const base: LedgerRead = {
-    path: file, exists: false, readable: true, rows: [], dropped: 0, roster: [], unconfirmed: [], held: [], links: [], coversAll: true,
+    path: file, exists: false, readable: true, rows: [], dropped: 0, roster: [], unconfirmed: [], held: [], links: [], told: [], coversAll: true,
     windowStart: null, bytes: 0, cleanEnd: true,
   };
   if (!fs.existsSync(file)) return base;
@@ -261,7 +384,7 @@ export function readLedger(file: string = ledgerPath()): LedgerRead {
     // statement about the developer's own data.
     return { ...base, readable: false };
   }
-  const { rows, dropped, rosters, unconfirmed, held, links } = parseLines(buf.toString("utf8"));
+  const { rows, dropped, rosters, unconfirmed, held, links, told } = parseLines(buf.toString("utf8"));
   rows.sort((a, b) => a.ts - b.ts);
   return {
     ...base,
@@ -271,6 +394,7 @@ export function readLedger(file: string = ledgerPath()): LedgerRead {
     unconfirmed,
     held,
     links,
+    told,
     coversAll: dropped === 0,
     windowStart: rows.length ? rows[0].ts : null,
     bytes: buf.length,
@@ -310,6 +434,8 @@ export function trimLedger(
     // Carried for the same reason, or the screen's count would vanish the first time retention
     // fires. Aged out by the same rule as the calls.
     const keptUnconfirmed = read.unconfirmed.filter((r) => r.ts >= cutoff).slice(-maxRows);
+    // What the agent was told: carried, aged out and capped by the same rule as the calls.
+    const keptTold = read.told.filter((r) => r.ts >= cutoff).slice(-maxRows);
     // The held keys and each tool's links are carried too: written once per process, they would
     // otherwise vanish the first time retention fires and the screen would lose its keys.
     const lines = [
@@ -318,6 +444,7 @@ export function trimLedger(
       ...read.held.map((r) => JSON.stringify(r)),
       ...read.links.map((r) => JSON.stringify(r)),
       ...keptUnconfirmed.map((r) => JSON.stringify(r)),
+      ...keptTold.map((r) => JSON.stringify(r)),
       ...kept.map((r) => JSON.stringify(r)),
     ].join("\n") + "\n";
     fs.writeFileSync(tmp, lines, "utf8");

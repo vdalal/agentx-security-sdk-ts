@@ -41,6 +41,8 @@ export const WRAP_SNIPPET: readonly string[] = [
 
 const RULE = "=".repeat(75);
 const DEFAULT_TOOL_ROWS = 25;
+/** Gateway outcomes that open NEEDS A LOOK on the grouped screen: anything other than allowed. */
+const NEEDS_A_LOOK_STATUSES = new Set(["CHALLENGED", "WOULD_BLOCK", "HELD", "UNCHECKED", "FAULT", "REFUSED", "HALTED"]);
 const DEFAULT_CALL_ROWS = 50;
 const MAX_WHOLE_NAME = 40;
 const MAGNITUDE_WORTH_SHOWING = 100;
@@ -245,7 +247,8 @@ function trimmedNote(read: LedgerRead, indent = "  "): string[] {
  * and the test guarding it was guarding a risk the code did not have.
  */
 /** Statuses of calls that did not run: the gateway stopped them, a person did not approve, no verdict came, or a loop breaker halted them. */
-const DID_NOT_RUN = new Set(["CHALLENGED", "HELD", "REFUSED", "HALTED"]);
+// Also read by wrap.ts: a call under any other verdict (or none) runs, so it gets its run-file line.
+export const DID_NOT_RUN: ReadonlySet<string> = new Set(["CHALLENGED", "HELD", "REFUSED", "HALTED"]);
 
 /** The tools in this ledger with at least one call that RAN. A row is not a run (review). */
 function toolsThatRan(read: LedgerRead): Set<string> {
@@ -490,19 +493,30 @@ export function renderTools(read: LedgerRead, opts: ViewOptions = {}, novelty: r
   ];
   if (!read.rows.length) return [...out, ...emptyScreen(read, true)].join("\n");
 
+  // The order the Python screen prints, so the two doors read alike: the headline, NEEDS A LOOK,
+  // what changed, the tools, then context (roster, keys) and the one next command. Each block
+  // ends with a blank line; an empty block prints nothing.
   out.push(...trimmedNote(read));
   const tools = summariseTools(read.rows);
   const limit = effectiveLimit(opts, DEFAULT_TOOL_ROWS);
   const shown = limit === null ? tools : tools.slice(0, limit);
   out.push(`  ${plural(read.rows.length, "call")} across ${plural(tools.length, "tool")}${sincePhrase(read.windowStart)}${zonePhrase()}`);
-  out.push(...rosterLine(read));
-  out.push(...keysLines(read));
-  out.push(...gatewayLines(read));
-  out.push(...unconfirmedLines(read));
-  if (shown.length < tools.length) {
-    out.push(`  (showing the busiest ${shown.length}; ${tools.length - shown.length} more not listed: use --all)`);
-  }
+  // The gateway's counts sit under the headline when nothing in them needs a look, and open
+  // NEEDS A LOOK when something does: a stop, a call flagged while watching, one held, one it
+  // could not check, or a write whose read-back did not confirm it.
+  const gateway = gatewayLines(read);
+  const unconfirmed = unconfirmedLines(read);
+  // Where the gateway's counts go is decided by the gateway's outcomes alone: an all-clear
+  // ("5 allowed, 0 stopped") stays under the first line even when an unconfirmed write opens
+  // NEEDS A LOOK (code review).
+  const gatewayNeedsLook = read.rows.some((r) => r.status && NEEDS_A_LOOK_STATUSES.has(r.status));
+  const needsLook = gatewayNeedsLook || unconfirmed.length > 0;
+  if (!gatewayNeedsLook) out.push(...gateway);
   out.push("");
+  if (needsLook) out.push("  NEEDS A LOOK", ...(gatewayNeedsLook ? gateway : []), ...unconfirmed, "");
+
+  // What changed since the reader last looked, above the table now, as on the Python screen.
+  if (novelty.length) out.push(...novelty, "");
 
   // The same widths as the Python screen: "  %-20s  %6s  %-13s %s", ARGUMENTS gets 75 - 46.
   const row = (a: string, b: string, c: string, d: string) => `  ${pad(a, 20)}  ${padLeft(b, 6)}  ${pad(c, 13)} ${d}`;
@@ -521,15 +535,17 @@ export function renderTools(read: LedgerRead, opts: ViewOptions = {}, novelty: r
     if (showAgents && s.agents.length) detail.push(`agent: ${fitNames(s.agents, 39)}`);
     if (detail.length) out.push(`  ${pad("", 20)}          ${detail.join("; ")}`);
   }
+  if (shown.length < tools.length) {
+    out.push(`  (showing the busiest ${shown.length}; ${tools.length - shown.length} more not listed: use --all)`);
+  }
   out.push("");
   if (unknownSurface) {
     out.push("  A dash under SURFACE means we could not tell what that tool touches.");
     out.push("");
   }
-  // After the table, before the footer: the table is what the agent did, this is what is
-  // different about it, and the footer is what to do next. An empty block prints nothing at
-  // all, so a quiet run does not grow a bare header over a blank space.
-  if (novelty.length) out.push(...novelty, "");
+  // Context after the table: the server's whole menu and the keys the agent held.
+  const context = [...rosterLine(read), ...keysLines(read)];
+  if (context.length) out.push(...context, "");
   out.push(...footer(read));
   return out.join("\n");
 }
