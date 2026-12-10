@@ -1,10 +1,23 @@
 # `@agentx-core/security-sdk`
 
-**See what your TypeScript AI agent actually did.**
+**Catch your AI agents breaking your rules. With an AgentX key, steer them to finish the job.**
 
-Wrap a tool in one line. Every call it makes is written down locally, and one command prints
-the report. Without a key nothing is blocked. With an AgentX key, `agentxProtect` asks your
-AgentX gateway before each call, and a call it stops does not run.
+Write a rule once. It travels with your agents into every sandbox, harness, and model.
+
+Wrap a tool in one line. Every call it makes is recorded on your machine, and one command prints
+the report. Wrap with `agentxProtect` and add an AgentX key, and the calls your rules forbid are
+stopped before they run.
+
+### New in 0.2.11
+
+- **Rules that count calls**, with `agentxProtect` and an AgentX key. Once a rule's count is reached (at most 20
+  invites an hour per account, say), the next call is stopped, and `blockDetails(result).retryAfter`
+  says when one can run again. Write the rule with the Python package's CLI (`agentx rule add
+  --at-most 20 --per 1h ...`) and send it with `agentx rule push`.
+- **Sensitive identifiers**, with `agentxProtect` and an AgentX key. A social security or other national id, driver's
+  license, passport, tax, card, bank account or routing number in a `SELECT *` result is blanked in
+  what the tool returns.
+- **`turn()`** (since 0.2.10) marks one request the agent works on, so each call belongs to it.
 
 ```bash
 npm install @agentx-core/security-sdk
@@ -332,6 +345,13 @@ What each answer does, which is what the Python SDK does:
   approval pays once; the earlier call never runs. When a payment a person denied comes again (the same id
   within 24 hours, or the same call within 10 minutes), the held call says so, in the holds list
   and on agentx-core.com/app.
+- **Too many calls in a window:** a team rule that counts calls, such as at most 20 invites an
+  hour per account (the Python package's CLI, from `pip install agentx-security-sdk`:
+  `agentx rule add --tool send_invite --at-most 20 --per 1h --by account --why "..."`, then
+  `agentx rule push`). One rule can name more than one tool, and calls to all of them share one
+  count. Past the limit the gateway stops
+  the call and says when the next can run; `blockDetails(result).retryAfter` holds that UTC time.
+  A stopped call does not count.
 - **A tool a team rule names changes:** the SDK says so once on stderr, so you can check the rule
   still fits. It reads `.agentx/team-rules.json` in your project, so a rule kept only on the
   gateway is not seen.

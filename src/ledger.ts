@@ -53,6 +53,31 @@ export interface CallRow {
   model?: string;
   /** What the tool returned, as its shape only: merged in from its result line by the reader. */
   result?: ResultShape;
+  /**
+   * The blanking mark: the result had no column names, so of the sensitive identifier columns
+   * only SSN and card numbers could be blanked (the Python ledger's `result_shape.blank_note`).
+   * Merged in from its `blank` line by the reader; a trimmed ledger carries it in the call row.
+   */
+  blankNote?: string;
+}
+
+/** A call's blanking mark, written after the tool returns. Joined to its call by `cid`. */
+interface BlankRow {
+  k: "blank";
+  ts: number;
+  cid: string;
+  note: string;
+}
+
+/** Append a call's blanking mark. Never creates the file (its call row did), never throws. */
+export function appendBlankNote(cid: string, note: string, file: string = ledgerPath()): void {
+  try {
+    if (!cid || !fs.existsSync(file)) return;
+    const row: BlankRow = { k: "blank", ts: Date.now(), cid, note };
+    fs.appendFileSync(file, JSON.stringify(row) + "\n", "utf8");
+  } catch {
+    /* a ledger problem is never a tool problem */
+  }
 }
 
 /** What a call returned, reduced to its shape: success or error, its size in characters, and an object's top-level field names. Never the result itself. */
@@ -150,7 +175,7 @@ export interface ToldRow {
   turn?: string;
 }
 
-type Row = CallRow | TrimRow | RosterRow | UnconfirmedRow | HeldRow | LinksRow | ResultRow | ToldRow;
+type Row = CallRow | TrimRow | RosterRow | UnconfirmedRow | HeldRow | LinksRow | ResultRow | ToldRow | BlankRow;
 
 // "Told" lines written before this process's first call wait here: `rulesForAgent()` usually runs before
 // the agent's first call, and a ledger created by it would hide the first-run notice, which keys on the
@@ -260,6 +285,7 @@ function parseLines(text: string): { rows: CallRow[]; dropped: number; rosters: 
   const heldBy = new Map<string, HeldRow>();
   const linksBy = new Map<string, LinksRow>();
   const results = new Map<string, ResultShape>();
+  const blanks = new Map<string, string>();
   let dropped = 0;
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
@@ -289,6 +315,8 @@ function parseLines(text: string): { rows: CallRow[]; dropped: number; rosters: 
     } else if (r && r.k === "result" && typeof r.cid === "string" && typeof r.ok === "boolean") {
       // The first result for a call stands: a call returns once.
       if (!results.has(r.cid)) results.set(r.cid, resultShape(r));
+    } else if (r && r.k === "blank" && typeof r.cid === "string" && typeof r.note === "string" && r.note) {
+      if (!blanks.has(r.cid)) blanks.set(r.cid, r.note);
     } else if (r && r.k === "told" && typeof r.ts === "number" && Array.isArray(r.rules)
       && (r.route === "system_prompt" || r.route === "stop")) {
       const rules = (r.rules as unknown[])
@@ -323,11 +351,13 @@ function parseLines(text: string): { rows: CallRow[]; dropped: number; rosters: 
         ...(typeof r.model === "string" && r.model ? { model: r.model } : {}),
         // A trimmed ledger carries the result inside its call row.
         ...(r.result && typeof r.result === "object" && typeof r.result.ok === "boolean" ? { result: resultShape(r.result) } : {}),
+        ...(typeof r.blankNote === "string" && r.blankNote ? { blankNote: r.blankNote } : {}),
       });
     }
   }
   for (const row of rows) {
     if (!row.result && row.cid && results.has(row.cid)) row.result = results.get(row.cid);
+    if (!row.blankNote && row.cid && blanks.has(row.cid)) row.blankNote = blanks.get(row.cid);
   }
   return { rows, dropped, rosters, unconfirmed, held: [...heldBy.values()], links: [...linksBy.values()], told };
 }

@@ -33,6 +33,11 @@ export interface TeamRule {
   unit?: string;
   recipient?: string;
   safe_alternative?: string;
+  // A rule that counts calls over time, checked by a gateway only.
+  at_most?: number;
+  per?: string;
+  by?: string;
+  then?: string;
   [extra: string]: unknown;
 }
 
@@ -48,7 +53,8 @@ const CONTROL_ALL_RE = /[\u0000-\u001f\u007f-\u009f]/g;
 
 // The fields that change what a rule checks or says (Python `team_rules.RULE_VERSION_FIELDS`).
 const RULE_VERSION_FIELDS = ["tools", "match", "argument", "hold_at", "currency", "currency_field", "unit",
-  "recipient", "only_in", "action", "where_ask_unsupported", "why", "safe_alternative"];
+  "recipient", "only_in", "action", "where_ask_unsupported", "why", "safe_alternative",
+  "at_most", "per", "by", "then"];
 const RULE_VERSION_DEFAULTS: Record<string, unknown> = { action: "ask", where_ask_unsupported: "warn" };
 
 /**
@@ -129,8 +135,38 @@ function holdAtWords(holdAt: number | Record<string, number>, currency?: string)
   return `${said}, and ${num(Math.min(...Object.values(holdAt)))}${unit} anywhere else`;
 }
 
+const PER_RE = /^([1-9][0-9]{0,5})([mhd])$/;
+
+/** "1h" -> "the last hour", "30m" -> "the last 30 minutes" (Python `_window_words`). */
+function windowWords(per: unknown): string {
+  const m = PER_RE.exec(String(per));
+  if (!m) return `the last ${String(per)}`;
+  const n = Number(m[1]);
+  const unit = ({ m: "minute", h: "hour", d: "day" } as Record<string, string>)[m[2]];
+  return n === 1 ? `the last ${unit}` : `the last ${n} ${unit}s`;
+}
+
+/** A rule that counts calls over time (it has `at_most`); only a gateway counts. */
+export function isCountRule(rule: TeamRule): boolean {
+  return "at_most" in rule;
+}
+
+/** "once 20 such calls for the same account ran in the last hour" (Python `count_says`). */
+function countSays(rule: TeamRule): string {
+  const by = String(rule.by);
+  const whose = by === "key" ? "" : by === "agent" ? " from the same agent" : by === "session" ? " in the same session"
+    : ` for the same ${by.split(".").pop()!.replace(/_/g, " ")}`;
+  const n = Number(rule.at_most);
+  return `once ${n} such call${n === 1 ? "" : "s"}${whose} ran in ${windowWords(rule.per)}`;
+}
+
 function describe(rule: TeamRule): string {
   const quoted = (xs: string[]) => xs.map((m) => `"${m}"`);
+  if (isCountRule(rule)) {
+    const shown = shownPhrases(rule);
+    const words = shown.length ? ` that contains ${joined(quoted(shown), "and")}` : "";
+    return `${joined(rule.tools.map((t) => `a call to the tool '${t}'`), "or")}${words}, ${countSays(rule)}${onlyInWords(rule)}`;
+  }
   if ("argument" in rule && "hold_at" in rule && rule.hold_at !== undefined) {
     const shown = shownPhrases(rule);
     const words = shown.length ? ` that contains ${joined(quoted(shown), "and")} and` : "";
@@ -148,9 +184,17 @@ function sentenceEnd(text: unknown): string {
   return !s || ".!?".includes(s[s.length - 1]) ? s : s + ".";
 }
 
-/** The one line the agent is told for `rule` (Python `rule_sentence`). */
-export function ruleSentence(rule: TeamRule): string {
-  const parts = [`Ask a person before ${describe(rule)}.`, `Why: ${sentenceEnd(rule.why)}`];
+/** The one line the agent is told for `rule` (Python `rule_sentence`). `counted`: a gateway counts this
+ * agent's calls; without one a counting rule is said as a limit to keep. */
+export function ruleSentence(rule: TeamRule, counted = true): string {
+  let first = `Ask a person before ${describe(rule)}.`;
+  if (isCountRule(rule)) {
+    const d = describe(rule);
+    const said = !counted ? "is past your team's limit; stay under it"
+      : rule.then === "stop" ? "is stopped, and the stop says when the next call can run" : "needs a person first";
+    first = `${d.slice(0, 1).toUpperCase()}${d.slice(1)}, ${said}.`;
+  }
+  const parts = [first, `Why: ${sentenceEnd(rule.why)}`];
   if (typeof rule.safe_alternative === "string" && rule.safe_alternative.trim()) {
     parts.push(`Safe alternative: ${sentenceEnd(rule.safe_alternative)}`);
   }
@@ -161,10 +205,10 @@ export function ruleSentence(rule: TeamRule): string {
 }
 
 /** The block the agent is told, or "" when no rule is active (Python `rules_block`). */
-export function rulesBlock(rules: readonly TeamRule[]): string {
+export function rulesBlock(rules: readonly TeamRule[], counted = true): string {
   const active = rules.filter((r) => r.active !== false);
   if (!active.length) return "";
-  return [RULES_BLOCK_TITLE, ...active.map((r) => "- " + ruleSentence(r))].join("\n");
+  return [RULES_BLOCK_TITLE, ...active.map((r) => "- " + ruleSentence(r, counted))].join("\n");
 }
 
 /** Why `value` cannot be a rule's safe alternative, or null when it can (Python `safe_alternative_problem`). */
@@ -216,7 +260,7 @@ export interface RulesForAgentOptions {
 // The gateway's answer to GET /v1/rules, kept a minute per (gateway, key): a prompt built per request
 // would otherwise wait up to 3 s on the gateway each time. Python `_gateway_rules`.
 const GATEWAY_RULES_TTL_MS = 60_000;
-const gatewayRulesSeen = new Map<string, { at: number; listed: TeamRule[] | null }>();
+const gatewayRulesSeen = new Map<string, { at: number; listed: TeamRule[] | null; counts?: boolean }>();
 
 /** For tests: forget the gateway answers kept. */
 export function __resetGatewayRulesForTests(): void {
@@ -232,8 +276,14 @@ async function gatewayRules(address: ReturnType<typeof resolveGatewayUrl>, key: 
   const listed = view && Array.isArray(view.list) && view.readable !== false && view.source !== "none"
     ? (view.list as unknown[]).map(checkedRule).filter((r): r is TeamRule => r !== null)
     : null;
-  gatewayRulesSeen.set(slot, { at: Date.now(), listed });
+  gatewayRulesSeen.set(slot, { at: Date.now(), listed, counts: view?.counts_calls === true });
   return listed;
+}
+
+/** Whether the gateway last read for this key said it counts calls for a rule with a limit (Python
+ * `_gateway_counts_calls`). False when unknown. */
+function gatewayCountsCalls(address: ReturnType<typeof resolveGatewayUrl>, key: string): boolean {
+  return gatewayRulesSeen.get(`${address.url}\n${key}`)?.counts === true;
 }
 
 /**
@@ -302,13 +352,18 @@ export function recordTeamRuleStop(body: Record<string, unknown> | null | undefi
  */
 export async function rulesForAgent(opts: RulesForAgentOptions = {}): Promise<string> {
   let rules: TeamRule[];
+  let source: "gateway" | "file";
   try {
-    rules = (await rulesInForce(opts)).rules;
+    ({ rules, source } = await rulesInForce(opts));
   } catch (err) {
     warnOnce("rules-for-agent-unreadable", `⚠️  [AgentX] Could not read the team rules (${(err as Error).message}), so the agent is told none.`);
     return "";
   }
-  const text = rulesBlock(rules);
+  // "Is stopped" only where the gateway said it counts (Python's `rules_for_agent`); otherwise a
+  // counting rule is told as a limit to keep.
+  const key = opts.key !== undefined ? opts.key : resolveApiKey();
+  const counted = source === "gateway" && !!key && gatewayCountsCalls(resolveGatewayUrl(opts.gatewayUrl), key);
+  const text = rulesBlock(rules, counted);
   // Recorded only inside turn(), as Python's `_record_handed`: outside one the turn is not known,
   // and a note with no turn says nothing true about which turn was told.
   const turn = currentRun();

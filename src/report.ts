@@ -664,6 +664,9 @@ export function renderCalls(read: LedgerRead, opts: ViewOptions = {}): string {
     const surface = SURFACE_LABELS[r.surface] ?? "-";
     if (surface === "-") dashOnPage = true;
     out.push(row(localClock(r.ts), fit(r.tool || "(unnamed)", 20), labels[i], surface, fitNames(r.args, argsWidth)));
+    // A reviewer's line, as on the Python screen: identifiers other than SSN and card numbers
+    // came back in this call's result.
+    if (r.blankNote) out.push(`            blanking: ${fit(r.blankNote, 75 - 22)}`);
   });
   out.push("");
   const legend = Object.keys(CALL_STATUS_MEANINGS).filter((w) => labels.includes(w));
@@ -788,6 +791,9 @@ export function jsonPayload(read: LedgerRead, view: "tools" | "calls", opts: Vie
       count_bucket: r.quantity,
       surface: surfaceLabel(r.surface),
       agent: r.agent || null,
+      // Set when this call's result had no column names, so only SSN and card numbers could be
+      // blanked in it; null otherwise (the Python audit's `blank_note`).
+      blank_note: r.blankNote ?? null,
     }));
   }
   return base;

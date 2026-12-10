@@ -28,6 +28,8 @@
  * `\d` reads every Unicode digit, as Python's `re` does on a str (JavaScript's reads only 0-9).
  */
 
+import identifiers from "./sensitive_identifiers.json";
+
 const PATTERNS: Record<string, string> = {
   EMAIL: "[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\\.[a-zA-Z0-9-.]+",
   PHONE: "(?<![0-9A-Za-z_])(?:\\+\\d{1,2}[\\s.-]?)?\\(?\\d{3}\\)?[\\s.-]?\\d{3}[\\s.-]?\\d{4}(?:\\s*(?:[xX]|[eE][xX][tT]\\.?)\\s*\\d{1,6})?(?![0-9A-Za-z_])",
@@ -76,6 +78,48 @@ const VALIDATORS: Record<string, (s: string) => boolean> = { CREDIT_CARD: luhnOk
 /** What this package can redact, sorted, as the Python SDK advertises it. */
 export const SCRUBBABLE_CATEGORIES: readonly string[] = Object.keys(PATTERNS).sort();
 
+/**
+ * Blanking the sensitive identifier columns by NAME (the gateway's `columns_to_blank`, on a
+ * `SELECT *` read): social security and other national ids, driver's license, passport, tax, card,
+ * bank account and routing numbers. Most have no fixed shape, so no pattern finds them; their
+ * column name does. The list is `sensitive_identifiers.json`, a byte-identical copy of the one file
+ * the gateway and the Python SDK read. Passed to `scrubResult` as one more target,
+ * `BLANK_IDENTIFIER_COLUMNS`, so every path that scrubs (the tool's own `toModelOutput` too) blanks.
+ * Python: `_identifier_is_sensitive_keyless`, `_blank_identifier_columns`.
+ */
+export const BLANK_IDENTIFIER_COLUMNS = "IDENTIFIER_COLUMNS";
+export const BLANKED_IDENTIFIER = "[REDACTED_IDENTIFIER]";
+/** The call's record when its result had no column names (Python `_BLANK_NOTE_NO_NAMES`). */
+export const BLANK_NOTE_NO_NAMES = "no column names: only fixed-shape identifiers blanked";
+const IDENTIFIER_COLUMNS = new Set<string>(identifiers.columns);
+const IDENTIFIER_SQUASHED = new Set<string>(
+  identifiers.columns.filter((t) => t.includes("_")).map((t) => t.replace(/_/g, "")));
+const ABOUT_PREFIXES: readonly string[] = identifiers.about_prefixes;
+/** `whole_name_only` (`sin`): the whole column name only (`lat_sin` is a sine, not a national id). */
+const WHOLE_NAME_ONLY = new Set<string>(identifiers.whole_name_only ?? []);
+
+/** Is this column name a sensitive identifier: one of the list, a prefixed form (`customer_ssn`,
+ *  `c.ssn`), and not a statement about one (`has_passport`)? */
+export function identifierIsSensitive(name: string): boolean {
+  let ident = String(name).replace(/[`"'[\]]/g, "").trim();
+  if (!ident || !/^[A-Za-z0-9_.-]+$/.test(ident)) return false;
+  const column = (ident.split(".").pop() as string)
+    .replace(/(?<=[a-z0-9])(?=[A-Z])/g, "_").toLowerCase().replace(/-/g, "_");
+  if (WHOLE_NAME_ONLY.has(column)) return true;
+  ident = ident.replace(/(?<=[a-z0-9])(?=[A-Z])/g, "_").toLowerCase().replace(/[-.]/g, "_");
+  const about = (s: string) => ABOUT_PREFIXES.some((p) => s.startsWith(p));
+  const last = ident.split("_").pop() as string;
+  if (IDENTIFIER_SQUASHED.has(last) && !about(ident)) return true;
+  for (const tok of IDENTIFIER_COLUMNS) {
+    if (WHOLE_NAME_ONLY.has(tok)) continue;
+    if (ident === tok || ident.endsWith(`_${tok}`)) {
+      if (about(ident.slice(0, ident.length - tok.length))) continue;
+      return true;
+    }
+  }
+  return false;
+}
+
 /** The categories asked for that this package can redact, in the order asked. */
 export function honouredTargets(targets: readonly unknown[]): string[] {
   return targets.map((t) => String(t)).filter((t) => t.toUpperCase() in PATTERNS);
@@ -83,7 +127,8 @@ export function honouredTargets(targets: readonly unknown[]): string[] {
 
 /** The categories asked for that this package cannot redact, upper-cased and sorted. Named, never dropped. */
 export function unhonouredTargets(targets: readonly unknown[]): string[] {
-  return [...new Set(targets.map((t) => String(t).toUpperCase()))].filter((t) => !(t in PATTERNS)).sort();
+  return [...new Set(targets.map((t) => String(t).toUpperCase()))]
+    .filter((t) => !(t in PATTERNS) && t !== BLANK_IDENTIFIER_COLUMNS).sort();
 }
 
 function scrubString(text: string, targets: readonly unknown[]): string {
@@ -106,15 +151,69 @@ export interface Scrubbed {
   value: unknown;
   /** True when something in the result had no form this could redact (it is left as it was). */
   unreadable: boolean;
+  /** True when the identifier columns were to be blanked by name and the result carried no
+   *  column names (prose, a bare array of values): only SSN and card numbers, by pattern, were. */
+  noColumnNames?: boolean;
 }
 
 /**
  * Redact a result by the rule at the top of this file. A string is redacted as a string, as in
- * Python. Anything else is redacted in its JSON form.
+ * Python, unless the identifier columns are to be blanked and it is JSON text, which is read as its
+ * JSON. Anything else is redacted in its JSON form.
  */
 export function scrubResult(data: unknown, targets: readonly unknown[]): Scrubbed {
+  const done = scrubResultAsIs(data, targets);
+  // An empty result has nothing to blank, so it is never said to lack column names.
+  return done.noColumnNames && resultIsEmpty(data) ? { ...done, noColumnNames: false } : done;
+}
+
+/** Nothing to blank: null, undefined, an empty array or plain object, or text that is empty, `[]`,
+ *  `{}` or `null` (the Python SDK's `_result_is_empty`). */
+export function resultIsEmpty(data: unknown): boolean {
+  if (data === null || data === undefined) return true;
+  if (Array.isArray(data)) return data.length === 0;
+  if (typeof data === "string") return ["", "[]", "{}", "null"].includes(data.trim());
+  if (typeof data === "object" && Object.getPrototypeOf(data) === Object.prototype) return Object.keys(data).length === 0;
+  return false;
+}
+
+function scrubResultAsIs(data: unknown, targets: readonly unknown[]): Scrubbed {
   if (!targets.length || data === null || data === undefined) return { value: data, unreadable: false };
-  if (typeof data === "string") return { value: scrubString(data, targets), unreadable: false };
+  const blank = targets.some((t) => String(t).toUpperCase() === BLANK_IDENTIFIER_COLUMNS);
+  let sawNames = false;
+  let redactions = 0;
+  // Python's `_scrub_pii`, plus the identifier columns by name, over plain JSON data.
+  const walk = (v: unknown): unknown => {
+    if (typeof v === "string") {
+      const done = scrubString(v, targets);
+      if (done !== v) redactions += 1;
+      return done;
+    }
+    if (Array.isArray(v)) return v.map(walk);
+    if (v && typeof v === "object") {
+      sawNames = true;
+      const out: Record<string, unknown> = {};
+      for (const [k, item] of Object.entries(v as Record<string, unknown>)) {
+        if (blank && item !== null && item !== undefined && identifierIsSensitive(k)) {
+          out[k] = BLANKED_IDENTIFIER;
+          redactions += 1;
+        } else out[k] = walk(item);
+      }
+      return out;
+    }
+    return v;
+  };
+  if (typeof data === "string") {
+    if (blank && /^\s*[[{]/.test(data)) {
+      try {
+        const walked = walk(JSON.parse(data));
+        return { value: redactions ? JSON.stringify(walked) : data, unreadable: false, noColumnNames: !sawNames };
+      } catch {
+        /* not JSON after all: a string, as below */
+      }
+    }
+    return { value: scrubString(data, targets), unreadable: false, noColumnNames: blank };
+  }
   let text: string | undefined;
   try {
     // The model's own form: plain JSON.stringify, no replacer, the way a tool result is handed
@@ -128,24 +227,8 @@ export function scrubResult(data: unknown, targets: readonly unknown[]): Scrubbe
   // A function, a symbol, a toJSON that returns undefined: the model is handed nothing, so there
   // is nothing to clean and nothing to report.
   if (text === undefined) return { value: data, unreadable: false };
-  let redactions = 0;
-  // Python's `_scrub_pii`, over plain JSON data.
-  const walk = (v: unknown): unknown => {
-    if (typeof v === "string") {
-      const done = scrubString(v, targets);
-      if (done !== v) redactions += 1;
-      return done;
-    }
-    if (Array.isArray(v)) return v.map(walk);
-    if (v && typeof v === "object") {
-      const out: Record<string, unknown> = {};
-      for (const [k, item] of Object.entries(v as Record<string, unknown>)) out[k] = walk(item);
-      return out;
-    }
-    return v;
-  };
   const walked = walk(JSON.parse(text));
-  return { value: redactions ? walked : data, unreadable: false };
+  return { value: redactions ? walked : data, unreadable: false, noColumnNames: blank && !sawNames };
 }
 
 /** A list printed as Python prints one, so a TypeScript line reads as the Python line does: ['EMAIL', 'PHONE']. */

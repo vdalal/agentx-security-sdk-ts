@@ -1,7 +1,7 @@
 {
   "name": "@agentx-core/security-sdk",
-  "version": "0.2.10",
-  "description": "See what your TypeScript AI agent actually did, and with an AgentX key, block it. Wrap a tool in one line; every call is recorded locally (tool name, argument names, never values) and `audit` prints the report. agentxProtect asks your AgentX gateway before each call.",
+  "version": "0.2.11",
+  "description": "Catch your AI agents breaking your rules. Wrap a tool in one line: every call is recorded locally (tool name, argument names, never values). With agentxProtect and an AgentX key, the calls your rules forbid are stopped before they run.",
   "license": "MIT",
   "author": "AgentX <founders@agentx-core.com> (https://agentx-core.com)",
   "homepage": "https://agentx-core.com",

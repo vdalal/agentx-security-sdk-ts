@@ -28,14 +28,14 @@ import {
   sanitizeDetail, warnOnce, watchSource, HITL_POLL_INTERVAL_S, type GatewayConfig, type Posture,
 } from "./gateway";
 import { noteBlock, noteGateway, noteHold, noteReadBack, noteWrapped, observeResult, recordCall, refusePlainFunction, setSessionProvider, warnIfNotWrapped, type WatchableTool, type WatchOptions } from "./wrap";
-import { appendUnconfirmed } from "./ledger";
+import { appendBlankNote, appendUnconfirmed } from "./ledger";
 import { errorName } from "./runs";
 import { AUDIT_COMMAND, HOLDS_COMMAND } from "./report";
 import { noteToolChange } from "./toolChanges";
 import { recordTeamRuleStop } from "./rulesForAgent";
 import { held, heldToSend, linker, markSent, refOf, type KeyUse } from "./credentials";
 import { environmentFields, failedDecision, forKeys } from "./environments";
-import { honouredTargets, pyList, scrubResult, unhonouredTargets } from "./scrub";
+import { BLANK_IDENTIFIER_COLUMNS, BLANK_NOTE_NO_NAMES, honouredTargets, pyList, scrubResult, unhonouredTargets } from "./scrub";
 
 export interface ProtectOptions extends WatchOptions {
   /** 'enforce' or 'audit'. Unset: a key enforces, no key watches. Beats AGENTX_POSTURE. */
@@ -74,6 +74,12 @@ export class AgentXCircuitBreakerTripped extends Error {
 
 const BLOCK_PREFIX = "🚨 [AgentX Security Block]";
 const DEFAULT_INSTRUCTION = "Your request has been blocked. Revise the action to a safe form and retry your tool execution turn immediately.";
+
+/** A team rule that counts calls stopped it: retrying at once is stopped again, so the agent is told to
+ * wait (Python's `_limit_instruction`, the same words). */
+export function limitInstruction(retryAfter: string): string {
+  return `This call is past a limit your team set. Do not retry it before ${retryAfter.replace("T", " ").replace(/Z$/, "")} UTC: do other work meanwhile, or stop and report when it can run.`;
+}
 
 /** The block string the model reads, character for character Python's `_format_block_payload`. */
 export function formatBlock(policy: string, receiptId: string, challenge: string, safePath?: string, instruction: string = DEFAULT_INSTRUCTION): string {
@@ -131,6 +137,17 @@ export interface BlockDetails {
   receiptId: string;
   challenge: string;
   safePath?: string;
+  /** When a team rule that counts calls ("at most 20 in any hour") stopped it: the UTC time the next
+   * call can run, "2026-12-07T14:32:05Z" (Python's `AgentXBlock.retry_after`). */
+  retryAfter?: string;
+}
+
+const RETRY_AFTER_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+
+/** The `retry_after` a gateway reply carries, only in that exact shape (Python's `retry_after_of`). */
+export function retryAfterOf(body: Record<string, unknown>): string | undefined {
+  const v = body.retry_after;
+  return typeof v === "string" && RETRY_AFTER_RE.test(v) ? v : undefined;
 }
 
 // A block is a string, so its parts cannot ride on it as Python's `AgentXBlock` attributes do.
@@ -757,13 +774,16 @@ async function decide(c: CallContext): Promise<unknown> {
     noteBlock();
     out(`🛑 [AgentX SDK] Stopped '${c.name}': ${policy} (your gateway).`);
     const safePath = body.safe_path || body.preferred_alternative || undefined;
+    const retryAfter = retryAfterOf(body);
     const details: BlockDetails = {
       policy,
       receiptId: String(body.receipt_id || "no-receipt"),
       challenge: String(body.challenge || "Policy violation detected. Please revise your intent."),
       ...(safePath ? { safePath: String(safePath) } : {}),
+      ...(retryAfter ? { retryAfter } : {}),
     };
-    return remember(formatBlock(details.policy, details.receiptId, details.challenge, details.safePath), details);
+    return remember(formatBlock(details.policy, details.receiptId, details.challenge, details.safePath,
+      retryAfter ? limitInstruction(retryAfter) : undefined), details);
   }
 
   if (body.error === "AgentX Cognitive Loop Aborted") {
@@ -790,13 +810,17 @@ async function decide(c: CallContext): Promise<unknown> {
   if (status === "ALLOWED" || status === "success") {
     out(`✅ [AgentX SDK] Allowed '${c.name}'.`);
     const asked: unknown[] = Array.isArray(body.pii_targets_to_scrub) ? body.pii_targets_to_scrub : [];
-    if (!asked.length) return runAllowed(c);
+    // A `SELECT *` read: the gateway names the sensitive identifier columns to blank by name.
+    const blankColumns = Array.isArray(body.columns_to_blank) && body.columns_to_blank.length > 0;
+    const targets: unknown[] = blankColumns ? [...asked, BLANK_IDENTIFIER_COLUMNS] : asked;
+    if (!targets.length) return runAllowed(c);
     if (c.posture === "audit") {
       // Watching never changes a result (the tool's own `verify` is the developer's, and the one
       // exception), so a scrub becomes a record of what would have been
       // removed, as Python's audit release files it.
       record(c, "WOULD_BLOCK", "Local DLP (PII scrub)");
-      out(`🔍 [AgentX SDK] Would have scrubbed ${pyList(asked.map((t) => stripControl(String(t))))} from '${c.name}' output:`);
+      const said = asked.length ? pyList(asked.map((t) => stripControl(String(t)))) : "the sensitive identifier columns";
+      out(`🔍 [AgentX SDK] Would have scrubbed ${said} from '${c.name}' output:`);
       out(`   ${watchScope(c)}, so the result was returned unchanged and recorded. See it:  ${AUDIT_COMMAND}`);
       return c.run();
     }
@@ -807,12 +831,17 @@ async function decide(c: CallContext): Promise<unknown> {
     // stderr, as the line beside it: stdout may be a protocol stream (a stdio MCP server).
     if (honoured.length) err(`🧹 [AgentX SDK] Local DLP Active. Scrubbing ${pyList(honoured.map(stripControl))} from output...`);
     if (unhonoured.length) err(`⚠️  [AgentX SDK] Asked to scrub ${pyList(unhonoured.map(stripControl))}, which this build cannot redact. Those values were NOT removed.`);
-    const done = scrubResult(await runAllowed(c), asked);
+    const done = scrubResult(await runAllowed(c), targets);
     // Said, never implied by the line above: part of the result could not be read, so it was not cleaned.
     if (done.unreadable) err(`⚠️  [AgentX SDK] Part of '${c.name}' output has no form this build can read, so it was NOT scrubbed.`);
+    // Python's words for the same gap, said and marked on the call's record (`audit --calls`).
+    if (done.noColumnNames) {
+      err(`⚠️  [AgentX SDK] '${c.name}' returned no column names, so only social security and card numbers could be blanked in it; other identifiers (license, passport, tax id, bank account) were not.`);
+      if (c.row?.cid) appendBlankNote(c.row.cid, BLANK_NOTE_NO_NAMES);
+    }
     // Kept for the tool's own `toModelOutput`, which is handed this value and decides what the
     // model gets from it (a Buffer read as text, a Map's entries): that is cleaned too.
-    rememberScrub(c.toolCallId, done.value, asked);
+    rememberScrub(c.toolCallId, done.value, targets);
     return done.value;
   }
 

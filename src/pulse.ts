@@ -188,12 +188,14 @@ export function isAutomationContext(
   }
 }
 
-/** The coarse data-plane mode, resolved the way the Python SDK resolves it. */
-export function mode(env: Env = process.env): "local" | "linked" | "cloud" {
+/** The coarse data-plane mode, resolved the way the Python SDK resolves it. `linked` is gone:
+ *  it is read as local, and a CONTROL_PLANE_URL alone no longer makes a mode. */
+export function mode(env: Env = process.env): "local" | "cloud" {
   const m = String(env.AGENTX_MODE ?? "").trim().toLowerCase();
-  if (m === "local" || m === "linked" || m === "cloud") return m;
+  if (m === "local" || m === "cloud") return m;
+  if (m === "linked") return "local";
   if (truthy(env.AGENTX_ALLOW_PAYLOAD_SYNC)) return "cloud";
-  return String(env.CONTROL_PLANE_URL ?? "").trim() ? "linked" : "local";
+  return "local";
 }
 
 function isHttp(url: string): boolean {
