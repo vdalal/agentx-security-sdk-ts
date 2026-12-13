@@ -8,6 +8,12 @@ Wrap a tool in one line. Every call it makes is recorded on your machine, and on
 the report. Wrap with `agentxProtect` and add an AgentX key, and the calls your rules forbid are
 stopped before they run.
 
+### New in 0.2.12
+
+- **The line printed when your program ends, and the report, use the words on agentx-core.com**: a call
+  your rules stopped is "caught and stopped", and one recorded while watching is "caught while
+  watching". The counts are the same.
+
 ### New in 0.2.11
 
 - **Rules that count calls**, with `agentxProtect` and an AgentX key. Once a rule's count is reached (at most 20
@@ -88,7 +94,8 @@ Each call becomes one line in `.agentx-calls.jsonl` in the current folder:
 file below keeps argument values only if you set `AGENTX_KEEP_ARG_VALUES=1`.) There is no code path
 from a value to that file: the wrapper reduces a call to its shape before anything is written, and
 `test/wrap.test.ts` asserts the file holds no value from a call carrying a SQL statement, an
-email address and a dollar figure. This is exactly what the Python SDK's `agentx audit` keeps.
+email address and a dollar figure. The Python SDK keeps the same, plus the site a web address in a
+call points at (the host alone) and an email recipient's domain, which this package does not record.
 
 The files are yours. `.agentx-calls.jsonl` is the record, and `.agentx-novelty.json` beside it
 remembers what you had already seen, so the "what changed" block below means something. With
@@ -438,7 +445,7 @@ and the report counts it. The tool's own option beats the variable.
 The record and the report work the same as with `agentxWatch`, plus what the gateway decided:
 
 ```
-  Your gateway checked 412 of them: 409 allowed, 3 stopped.
+  Your gateway checked 412 of them: 409 allowed, 3 caught and stopped.
   Rules that stopped calls: Mass Destructive Intent (3)
 ```
 
@@ -539,7 +546,7 @@ Our two TypeScript packages make different promises:
 - **This package** sends one anonymous usage pulse a day: an install id (a random token, not
   derived from you or your machine), the package version, your OS, and **counts** of calls and
   tools. With a key it also says whether a gateway answered, whether it was blocking or
-  watching, and how many calls it stopped, held or flagged while watching. Never tool names,
+  watching, and how many calls it stopped, held or caught while watching. Never tool names,
   arguments, paths, hostnames or keys.
 - **With a key, `agentxProtect` sends each wrapped call to your AgentX gateway**, at the address
   you set: the tool's name and its arguments, which is what the gateway needs to decide.

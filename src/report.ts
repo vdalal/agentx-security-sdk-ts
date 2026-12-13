@@ -561,9 +561,10 @@ export function gatewayLines(read: LedgerRead, indent = "  "): string[] {
   // "Checked" counts only calls the gateway gave a verdict on. A call it never answered, or that
   // could not be sent, is said on its own line and never folded into what the gateway decided.
   const decided = count("ALLOWED") + count("CHALLENGED") + count("WOULD_BLOCK") + count("HELD");
-  const parts = [`${count("ALLOWED")} allowed`, `${count("CHALLENGED")} stopped`];
+  // The end-of-run line's words (wrap.ts): "caught and stopped", "caught while watching".
+  const parts = [`${count("ALLOWED")} allowed`, `${count("CHALLENGED")} caught and stopped`];
   if (count("HELD")) parts.push(`${count("HELD")} held and not approved`);
-  if (count("WOULD_BLOCK")) parts.push(`${count("WOULD_BLOCK")} flagged while watching`);
+  if (count("WOULD_BLOCK")) parts.push(`${count("WOULD_BLOCK")} caught while watching`);
   // No "checked 0 of them: 0 allowed, 0 stopped" when nothing was checked: that zero leads, and
   // reads as though nothing happened, over a call that ran with no check (founder walk, row 8).
   const lines = decided ? [`${indent}Your gateway checked ${decided.toLocaleString("en-US")} of them: ${parts.join(", ")}.`] : [];
@@ -580,7 +581,7 @@ export function gatewayLines(read: LedgerRead, indent = "  "): string[] {
   const stopped = policies("CHALLENGED");
   if (stopped.length) lines.push(`${indent}Rules that stopped calls: ${fitNames(stopped, 75 - indent.length - 26)}`);
   const would = policies("WOULD_BLOCK");
-  if (would.length) lines.push(`${indent}Flagged while watching (they ran): ${fitNames(would, 75 - indent.length - "Flagged while watching (they ran): ".length)}`);
+  if (would.length) lines.push(`${indent}Caught while watching (they ran): ${fitNames(would, 75 - indent.length - "Caught while watching (they ran): ".length)}`);
   return lines;
 }
 

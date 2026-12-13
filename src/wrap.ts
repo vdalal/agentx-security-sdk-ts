@@ -149,6 +149,11 @@ function writeRoster(): void {
   appendRoster({ k: "roster", ts: Date.now(), session: session.id, tools: [...session.wrapped] });
 }
 
+/** TEST ONLY. The session-end lines, which otherwise print only from the exit hook. */
+export function __printReportForTests(): void {
+  printReport();
+}
+
 /** TEST ONLY. The counters as the pulse will see them. */
 export function __sessionStatsForTests(): pulse.SessionStats {
   return stats();
@@ -231,11 +236,14 @@ function printReport(): void {
   const decided = n("ALLOWED") + n("CHALLENGED") + n("WOULD_BLOCK") + n("HELD");
   const sent = [...session.verdicts.values()].reduce((a, b) => a + b, 0);
   if (sent) {
-    const parts = [`${n("ALLOWED")} allowed`, `${n("CHALLENGED")} stopped`];
-    // "flagged", not "would have been stopped": a watched scrub is counted here too, and it
-    // would have changed the result, not stopped the call.
+    // "caught and stopped": the website's word with what happened to the call, as the Python
+    // session summary's "Caught, stopped" line.
+    const parts = [`${n("ALLOWED")} allowed`, `${n("CHALLENGED")} caught and stopped`];
+    // "caught while watching", as the Python summary's "Caught, watching"; not "would have been
+    // stopped": a watched scrub is counted here too, and it would have changed the result, not
+    // stopped the call.
     if (n("HELD")) parts.push(`${n("HELD")} held for a person and not approved`);
-    if (n("WOULD_BLOCK")) parts.push(`${n("WOULD_BLOCK")} flagged while watching (${n("WOULD_BLOCK") === 1 ? "it" : "they"} ran)`);
+    if (n("WOULD_BLOCK")) parts.push(`${n("WOULD_BLOCK")} caught while watching (${n("WOULD_BLOCK") === 1 ? "it" : "they"} ran)`);
     // Only when the gateway decided something: "checked 0 tool calls: 0 allowed, 0 stopped" over a
     // call that ran unchecked reads as though nothing happened (founder walk, row 8).
     if (decided) stderr(` Your AgentX gateway checked ${plural(decided, "tool call")} across ${plural(session.toolNames.size, "tool")} this run: ${parts.join(", ")}.`);
