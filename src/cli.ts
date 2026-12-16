@@ -14,6 +14,7 @@ import { readNovelty, advanceMark, renderNovelty, noveltyPath } from "./novelty"
 import { holds, HOLDS_COMMAND } from "./holds";
 import { evidence, EVIDENCE_COMMAND } from "./evidence";
 import { envCommand, ENV_COMMAND } from "./envCommand";
+import { keyCommand, runCommand } from "./run";
 import { sanitizeDetail } from "./gateway";
 
 const USAGE = `
@@ -178,6 +179,8 @@ function requireCallsFailed(io: Io, file: string): number {
  * reads only the local record and stays synchronous in `main`, which its tests call directly.
  */
 export async function run(argv: string[], io: Io = defaultIo): Promise<number> {
+  if (argv[0] === "run") return runCommand(argv.slice(1), { out: io.out, err: io.err });
+  if (argv[0] === "key") return keyCommand(argv.slice(1), { out: io.out, err: io.err });
   if (argv[0] === "holds") return holds(argv.slice(1), io);
   if (argv[0] === "evidence") return evidence(argv.slice(1), io);
   if (argv[0] === "env") return envCommand(argv.slice(1), io);

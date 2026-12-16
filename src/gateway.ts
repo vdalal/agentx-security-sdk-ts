@@ -15,9 +15,11 @@
  *    product, so rules are not copied into this package. When the gateway
  *    cannot answer, `AGENTX_FAIL_MODE` alone decides.
  */
+import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import { SCRUBBABLE_CATEGORIES } from "./scrub";
+import { currentCallKey } from "./useKey";
 
 /** Seconds we wait for `/v1/evaluate`, and what we tell the gateway (Python `EVALUATE_TIMEOUT_S`). */
 export const EVALUATE_TIMEOUT_S = 30;
@@ -57,8 +59,14 @@ export function __resetWarningsForTests(): void {
 
 // ---- The key and the address ----------------------------------------------------------------
 
-/** `AGENTX_API_KEY` from the process environment only, never a `.env` file (Python `resolve_api_key`). */
+/**
+ * The enclosing `useKey` block's key first (useKey.ts), else `AGENTX_API_KEY` from the process
+ * environment only, never a `.env` file (Python `resolve_api_key`). Every reader of the key asks
+ * this, so the header, the posture and the held-call wait all follow a block's key.
+ */
 export function resolveApiKey(e: Env = env()): string | undefined {
+  const own = currentCallKey();
+  if (own) return own;
   const k = (e.AGENTX_API_KEY ?? "").trim();
   return k || undefined;
 }
@@ -96,6 +104,33 @@ function dotenvValue(name: string, cwd: string = process.cwd()): string | undefi
     found = v.trim();
   }
   return found || undefined;
+}
+
+/**
+ * A short, one-way fingerprint of a key (the first 16 hex characters of its SHA-256), never the key:
+ * on each call row, so a file made for one key (the evidence file's turns) lists only that key's
+ * calls when one process files calls under many (`useKey`, one key per customer).
+ */
+export function keyFingerprint(key: string): string {
+  return crypto.createHash("sha256").update(key).digest("hex").slice(0, 16);
+}
+
+/**
+ * One variable's value in the project's `.env`, or undefined, looking where Python's
+ * `load_env_file()` looks: ./.env, else ../.env when there is no ./.env.
+ */
+export function projectDotenvValue(name: string, cwd: string = process.cwd()): string | undefined {
+  return dotenvValue(name, fs.existsSync(path.join(cwd, ".env")) ? cwd : path.dirname(cwd));
+}
+
+/**
+ * Whether the project's `.env` sets `AGENTX_API_KEY`. Read only by `agentx run`, so it neither asks
+ * for a key nor injects a saved one over a key the app loads itself (dotenv never overrides a set
+ * variable, so an injected key would win). Never used as the key: the runtime still reads the
+ * process environment only.
+ */
+export function projectDotenvHasKey(cwd: string = process.cwd()): boolean {
+  return !!(projectDotenvValue("AGENTX_API_KEY", cwd) ?? "").trim();
 }
 
 export interface GatewayAddress {
@@ -181,8 +216,18 @@ export function unusableGatewayUrl(url: string): string | null {
  * A typo resolves to 'enforce': someone was trying to set a posture, and the only one worth
  * setting is the one that is not the default. AGENTX_ENFORCEMENT, the old name, is not read.
  */
+/**
+ * A posture value as the resolver reads it: lower-cased, trimmed, "watch" read as "audit" (Python
+ * `posture_word`). "watch" is the public word: the website says an install starts by watching.
+ * Any other unknown value still resolves to enforce.
+ */
+export function postureWord(v: unknown): string {
+  const s = String(v ?? "").trim().toLowerCase();
+  return s === "watch" ? "audit" : s;
+}
+
 export function resolvePosture(override: string | undefined, hasKey: boolean, e: Env = env()): Posture {
-  const norm = (v: unknown) => String(v ?? "").trim().toLowerCase();
+  const norm = postureWord;
   let raw: string;
   if (override !== undefined && override !== null) {
     raw = norm(override);
@@ -209,7 +254,7 @@ export function resolvePosture(override: string | undefined, hasKey: boolean, e:
 export function watchSource(override: string | undefined, posture: Posture, e: Env = env()): string | undefined {
   if (posture !== "audit") return undefined;
   if (override !== undefined && override !== null) return "tool option";
-  if (String(e.AGENTX_POSTURE ?? "").trim().toLowerCase() === "audit") return "AGENTX_POSTURE";
+  if (postureWord(e.AGENTX_POSTURE) === "audit") return "AGENTX_POSTURE";
   return undefined;
 }
 
@@ -424,6 +469,40 @@ function urlSourceWords(source: GatewayAddress["source"]): string {
   return "from AGENTX_GATEWAY_URL";
 }
 
+/** Something in front of the gateway, or the gateway, refused the request: not an outage, so the tool does not run. */
+function refusedRequest(status: number, text: string): Outcome {
+  return {
+    kind: "error",
+    message: `AgentX gateway request was rejected (HTTP ${status}). Either this gateway does not serve this request, or something in front of it refused the credential. Not an outage: the tool was NOT run, and retrying will not help. See the detail below.`,
+    // The page that refused it stays off the model's text, as in Python: a person reads it.
+    detail: sanitizeDetail(text.slice(0, 300)),
+    answered: true,
+    cause: "Gateway refused the request",
+  };
+}
+
+/**
+ * 403 or 407 when a proxy refused the connection, else undefined. Node's `fetch` throws both ways it can
+ * happen, and read as an outage the tool RAN by default:
+ * - the proxy this machine is set to use refuses the tunnel: "Proxy response (407)", a few causes deep;
+ * - the gateway's own address answers 407: "fetch failed" with an empty cause.
+ * Every other failure names itself (refused, reset and cut-off connections, no such host, TLS, a server that
+ * is no web server, a redirect loop; checked on Node 18, 20, 22 and 24), and a proxy that is down or answers
+ * 502 is an outage.
+ */
+export function proxyRefusal(e: unknown): 403 | 407 | undefined {
+  if (!(e instanceof TypeError) || e.message !== "fetch failed") return undefined;
+  let cause = (e as { cause?: unknown }).cause;
+  if (cause instanceof Error && !cause.message && !(cause as { code?: unknown }).code) return 407;
+  for (let depth = 0; cause instanceof Error && depth < 5; depth++) {
+    const said = /Proxy response \((403|407)\)/.exec(cause.message);
+    if (said) return Number(said[1]) as 403 | 407;
+    if (/proxy authentication required/i.test(cause.message)) return 407;
+    cause = (cause as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
 export async function postEvaluate(cfg: GatewayConfig, payload: Record<string, unknown>): Promise<Outcome> {
   const bad = unusableGatewayUrl(cfg.url);
   if (bad) {
@@ -468,16 +547,7 @@ export async function postEvaluate(cfg: GatewayConfig, payload: Record<string, u
     const identified = reasoningHeader !== null;
     const text = await res.text();
     if (res.status === 401) return { kind: "error", message: "Invalid AgentX API Key.", answered: true, cause: "Invalid AgentX API Key" };
-    if (res.status === 403 || res.status === 407) {
-      return {
-        kind: "error",
-        message: `AgentX gateway request was rejected (HTTP ${res.status}). Either this gateway does not serve this request, or something in front of it refused the credential. Not an outage: the tool was NOT run, and retrying will not help. See the detail below.`,
-        // The page that refused it stays off the model's text, as in Python: a person reads it.
-        detail: sanitizeDetail(text.slice(0, 300)),
-        answered: true,
-        cause: "Gateway refused the request",
-      };
-    }
+    if (res.status === 403 || res.status === 407) return refusedRequest(res.status, text);
     if (res.status >= 500) return { kind: "unreachable", reason: `gateway_${res.status}`, detail: text.slice(0, 300), identified };
     let body: unknown;
     try {
@@ -491,8 +561,10 @@ export async function postEvaluate(cfg: GatewayConfig, payload: Record<string, u
     // The reasoning tier rides a header on every verdict (Python reads it the same way).
     const keyPosture = (res.headers.get("x-agentx-posture") || "").trim().toLowerCase() === "enforce" ? "enforce" : null;
     return { kind: "verdict", body: body as Record<string, any>, reasoning: identified ? reasoningHeader === "1" : null, keyPosture };
-  } catch {
+  } catch (e) {
     if (controller.signal.aborted) return { kind: "unreachable", reason: "timeout", identified: false };
+    const refused = proxyRefusal(e);
+    if (refused) return refusedRequest(refused, "A proxy between this machine and the gateway refused the connection.");
     return { kind: "unreachable", reason: "connection_error", identified: false };
   } finally {
     clearTimeout(timer);

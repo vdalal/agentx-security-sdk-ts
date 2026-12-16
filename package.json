@@ -1,6 +1,6 @@
 {
   "name": "@agentx-core/security-sdk",
-  "version": "0.2.12",
+  "version": "0.2.13",
   "description": "Catch your AI agents breaking your rules. Wrap a tool in one line: every call is recorded locally (tool name, argument names, never values). With agentxProtect and an AgentX key, the calls your rules forbid are stopped before they run.",
   "license": "MIT",
   "author": "AgentX <founders@agentx-core.com> (https://agentx-core.com)",
@@ -47,9 +47,13 @@
     "node": ">=18"
   },
   "devDependencies": {
+    "@langchain/core": "^1.5.4",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@types/node": "^20.19.30",
+    "ai": "^7.1.5",
     "typescript": "^5.9.3",
-    "vitest": "^4.1.12"
+    "vitest": "^4.1.12",
+    "zod": "^4.6.7"
   },
   "dependencies": {
     "acorn": "8.19.0"

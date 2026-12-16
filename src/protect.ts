@@ -21,14 +21,15 @@
  *    caller passes `receipt_id=` (see `takeReceipt`). Only a receipt this process handed out is
  *    taken; any other `receipt_id` is the tool's own argument and is left alone.
  */
-import { AsyncLocalStorage } from "node:async_hooks";
+import { processStore, processValue } from "./processStore";
 import {
   buildPayload, callEnvironment, cleanVerdict, expireHold, flattenQuery, stripControl, gatewayAnswered, getStatus, hitlTimeoutSeconds, maxCognitiveTurns,
   noVerdictWords, postEvaluate, resolveApiKey, resolveFailMode, resolveGatewayUrl, resolvePosture,
   sanitizeDetail, warnOnce, watchSource, HITL_POLL_INTERVAL_S, type GatewayConfig, type Posture,
 } from "./gateway";
-import { noteBlock, noteGateway, noteHold, noteReadBack, noteWrapped, observeResult, recordCall, refusePlainFunction, setSessionProvider, warnIfNotWrapped, type WatchableTool, type WatchOptions } from "./wrap";
-import { appendBlankNote, appendUnconfirmed } from "./ledger";
+import { checkCallKey, setRunStarter } from "./useKey";
+import { markWrapped, noteBlock, noteGateway, noteHold, noteReadBack, noteWrapped, observeResult, recordCall, refusePlainFunction, setSessionProvider, warnIfNotWrapped, type WatchableTool, type WatchOptions } from "./wrap";
+import { appendBlankNote, appendUnconfirmed, callRowsWritten } from "./ledger";
 import { errorName } from "./runs";
 import { AUDIT_COMMAND, HOLDS_COMMAND } from "./report";
 import { noteToolChange } from "./toolChanges";
@@ -107,9 +108,34 @@ export function endSentence(text: unknown): string {
   return !s || ".!?".includes(s.slice(-1)) ? s : `${s}.`;
 }
 
-/** Whether a protected tool's result is an AgentX block rather than the tool's own answer (Python `is_block`). */
+// How a held call that did not run starts: `onHold` hands back one of these as JSON (`pyJson`).
+const NOT_APPROVED = [
+  "AgentX Human Override Denied",
+  "AgentX Human Escalation Dismissed",
+  "AgentX Held Call Replaced",
+  "AgentX Human Approval Unavailable",
+  "AgentX Human Escalation Timed Out",
+  "Unauthorized Polling",
+].map((error) => `{"error": ${JSON.stringify(error)}`);
+// How a call nothing decided starts: the gateway refused the key or the request, or cannot be used.
+const NO_VERDICT = "AgentX System Error: ";
+
+/**
+ * Whether a protected tool's result is an AgentX stop rather than the tool's own answer (Python
+ * `is_block`): a block, a held call no person approved, or a call nothing decided, such as when the
+ * gateway refuses the key (`isNoVerdict`). The tool did not run.
+ */
 export function isBlock(result: unknown): boolean {
-  return typeof result === "string" && result.startsWith(BLOCK_PREFIX);
+  return typeof result === "string" && (result.startsWith(BLOCK_PREFIX) || NOT_APPROVED.some((start) => result.startsWith(start)) || isNoVerdict(result));
+}
+
+/**
+ * Whether nothing decided the call: the gateway refused the key or the request, could not be used, or
+ * could not be reached with AGENTX_FAIL_MODE=closed (Python's `.no_verdict`). Fix the key or the
+ * gateway; changing the call does not help.
+ */
+export function isNoVerdict(result: unknown): boolean {
+  return typeof result === "string" && (result.startsWith(NO_VERDICT) || blockDetailsByText.get(result)?.receiptId === "failclosed-no-engine");
 }
 
 // NEVER "FAILED", AND NEVER "NOT EXECUTED". The call ran. An agent told it failed retries, and if
@@ -237,7 +263,9 @@ function remember(text: string, details: BlockDetails): string {
 
 /**
  * The policy, receipt, challenge and safe alternative of a block this process returned, or null
- * for anything else (a tool's own answer, a hold's outcome, or a block from another process).
+ * for anything else (a tool's own answer, a block from another process, or a held call no person
+ * approved or a refused key: `isBlock` is true for those two, and there is nothing to revise and send
+ * again).
  *
  *     const out = await tools.runSql.execute({ sql });
  *     const block = blockDetails(out);
@@ -311,14 +339,18 @@ interface Spend {
 }
 const newSpend = (): Spend => ({ reportedTokens: 0, reportedCostUsd: 0, estimatedTokens: 0 });
 
-const traces = new AsyncLocalStorage<{ trace: string; spend: Spend }>();
-let processTrace = "";
+// One store per process, not per copy (processStore.ts): a session the app's copy opened is the one
+// run's copy files the call under.
+const traces = processStore<{ trace: string; spend: Spend }>("session/v1");
 // Spend belongs to the run, as the trace does: inside `agentxSession` it is that session's,
-// outside one it is the process's (a Python process keeps one total for the same reason).
-let processSpend = newSpend();
+// outside one it is the process's (a Python process keeps one total for the same reason). The
+// process's own run, its spend, and whether the developer said where runs begin are one object per
+// process (processStore.ts), so a `recordSpend` or `startSecureSession` made through the app's copy
+// reaches the protect() run's copy installed: else the budget ceiling never sees the reported spend.
+const proc = processValue("process/v1", () => ({ trace: "", spend: newSpend(), runSaid: false }));
 
 function currentSpend(): Spend {
-  return traces.getStore()?.spend ?? processSpend;
+  return traces.getStore()?.spend ?? proc.spend;
 }
 
 /**
@@ -338,17 +370,17 @@ export function recordSpend(tokens: number = 0, costUsd: number = 0): void {
   if (Number.isFinite(costUsd) && costUsd) s.reportedCostUsd += costUsd;
 }
 
-// Set once the developer starts a run themselves outside `agentxSession` (`startSecureSession`):
-// they have said where runs begin, so the "one run for the whole process" line is no longer true.
-let processRunSaid = false;
+// `proc.runSaid`: set once the developer starts a run themselves outside `agentxSession`
+// (`startSecureSession`): they have said where runs begin, so the "one run for the whole process"
+// line is no longer true.
 
 function currentTrace(): string {
   const have = traces.getStore();
   if (have) return have.trace;
-  if (!processTrace) processTrace = newId();
-  if (!processRunSaid) warnOnce("process-run",
+  if (!proc.trace) proc.trace = newId();
+  if (!proc.runSaid) warnOnce("process-run",
     "[AgentX] Calls outside agentxSession share one run for this whole process, so your gateway's loop and repeat checks see them together. Right for a script. On a server, wrap each request: agentxSession(async () => { ... }).");
-  return processTrace;
+  return proc.trace;
 }
 
 // The ledger's `session` on each call row: the run this call is made in, read without the "one run
@@ -357,8 +389,8 @@ function currentTrace(): string {
 setSessionProvider(() => {
   const have = traces.getStore();
   if (have) return have.trace;
-  if (!processTrace) processTrace = newId();
-  return processTrace;
+  if (!proc.trace) proc.trace = newId();
+  return proc.trace;
 });
 
 /** Start a new run: inside `agentxSession`, for that session; outside one, for the process (Python `start_secure_session`). Returns the id. */
@@ -367,8 +399,8 @@ export function startSecureSession(): string {
   const have = traces.getStore();
   if (have) have.trace = id;
   else {
-    processTrace = id;
-    processRunSaid = true;
+    proc.trace = id;
+    proc.runSaid = true;
   }
   // Spend is NOT reset: Python's `start_secure_session` keeps the process total, so a script
   // that starts a run per task still reaches the budget ceiling (review). A new `agentxSession`
@@ -383,6 +415,8 @@ export function startSecureSession(): string {
 export function agentxSession<R>(fn: () => R): R {
   return traces.run({ trace: newId(), spend: newSpend() }, fn);
 }
+// A `useKey` block is its own run (useKey.ts): one customer's retries never count towards the next's.
+setRunStarter(agentxSession);
 
 /** Consecutive calls refused by this process while the gateway was down, per tool (Python's offline strikes). */
 const offlineStrikes = new Map<string, number>();
@@ -394,12 +428,16 @@ let sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 export function __setSleepForTests(fn: (ms: number) => Promise<void>): void {
   sleep = fn;
 }
+/** TEST ONLY: the spend the next call reports, as this copy sees it. */
+export function __spendForTests(): Spend {
+  return { ...currentSpend() };
+}
 /** TEST ONLY. */
 export function __resetProtectForTests(): void {
   auditBannerShown = false;
-  processTrace = "";
-  processRunSaid = false;
-  processSpend = newSpend();
+  proc.trace = "";
+  proc.runSaid = false;
+  proc.spend = newSpend();
   blockDetailsByText.clear();
   issuedReceipts.clear();
   scrubTargetsByCall.clear();
@@ -458,9 +496,9 @@ function watchScope(c: CallContext): string {
   return "Nothing is blocking";
 }
 
-function wouldHaveStopped(c: CallContext, policy: string): void {
+function wouldHaveStopped(c: CallContext, policy: string, recorded: boolean): void {
   out(`🔍 [AgentX SDK] Would have stopped '${c.name}':`);
-  out(`   ${policy}. ${watchScope(c)}, so it ran and was recorded. See it:  ${AUDIT_COMMAND}`);
+  out(`   ${policy}. ${watchScope(c)}, so it ran ${recorded ? `and was recorded. See it:  ${AUDIT_COMMAND}` : "but could not be recorded."}`);
 }
 
 function failOpenBanner(tool: string, reason: string, identified: boolean, detail?: string): void {
@@ -504,7 +542,9 @@ interface CallContext {
   row?: { cid?: string };
 }
 
-function record(c: CallContext, status: string, policy?: string): void {
+/** Writes this call's row. Returns whether it landed, so no line claims a record that is not there. */
+function record(c: CallContext, status: string, policy?: string): boolean {
+  const before = callRowsWritten();     // recordCall swallows a failed write, and this is one synchronous step
   try {
     const cid = recordCall(c.name, c.args, c.description, c.opts, { status, policy, posture: c.posture },
       c.credentialRefs as (() => KeyUse[] | undefined) | undefined);
@@ -512,6 +552,7 @@ function record(c: CallContext, status: string, policy?: string): void {
   } catch {
     /* a ledger problem is never a tool problem */
   }
+  return callRowsWritten() > before;
 }
 
 /**
@@ -586,18 +627,38 @@ export function wrapWords(text: string, width: number): string[] {
   return lines;
 }
 
+/**
+ * Set on the options `agentx run` passes for an MCP call: a held call is answered at once, never
+ * waited on, because an MCP client can time out in seconds (Python's `no_hold_wait` door). Not
+ * part of the public options and not exported from the package.
+ */
+export const NO_HOLD_WAIT = Symbol.for("agentx.run.noHoldWait");
+/** `run`'s stand-in tool (instrument.ts `protectedFor`): its execute is not the tool's code, so none is read from it. */
+export const STAND_IN = Symbol.for("agentx.run.standIn");
+
+/** What a held call answered at once says to the model: not run, tell the user, do not retry. Python's words. */
+export class HeldNow extends String {
+  constructor(readonly tool: string, readonly policy: string, readonly receiptId: string) {
+    super(`AgentX held this call on '${tool}' before it ran: it needs a person's approval (${policy}), so it ` +
+      "was not run. Tell the user it needs their approval. Do not retry it.");
+  }
+}
+
 /** A held call: wait for a person, as the Python SDK does. */
 async function onHold(c: CallContext, body: Record<string, any>): Promise<unknown> {
   const receipt = String(body.receipt_id ?? "");
   if (c.posture === "audit") {
     const policy = body.policy_triggered || "Human Approval Required";
-    record(c, "WOULD_BLOCK", policy);
-    wouldHaveStopped(c, policy);
+    wouldHaveStopped(c, policy, record(c, "WOULD_BLOCK", policy));
     return c.run();
   }
   noteHold();
   const heldFor = String(body.policy_triggered || "Human Approval Required");
   const notApproved = () => record(c, "HELD", heldFor);
+  if ((c.opts as { [NO_HOLD_WAIT]?: boolean })[NO_HOLD_WAIT]) {
+    notApproved();
+    return new HeldNow(c.name, heldFor, receipt);
+  }
   const limit = hitlTimeoutSeconds();
   out("");
   out("🚨 [AgentX SDK] Task suspended. This call is held for a person.");
@@ -735,7 +796,7 @@ async function decide(c: CallContext): Promise<unknown> {
   if (outcome.kind === "error") {
     if (outcome.detail) err(`[AgentX] Detail: ${outcome.detail}`);
     if (c.posture === "audit") {
-      err(`[AgentX] AUDIT: '${c.name}' could not be evaluated (${outcome.message}). The call RAN and is recorded as a FAULT, not a detection. It is NOT in your audit findings. An unevaluated call is not a clean one; fix this before trusting the report.`);
+      err(`[AgentX] AUDIT: '${c.name}' could not be evaluated (${outcome.message}). The call RAN and is counted as a FAULT, not a detection. It is NOT in your audit findings. An unevaluated call is not a clean one; fix this before trusting the report.`);
       record(c, "FAULT");
       return c.run();
     }
@@ -743,7 +804,7 @@ async function decide(c: CallContext): Promise<unknown> {
     // unusable address otherwise ends the run with "see the lines above" and nothing above.
     err(`[AgentX] '${c.name}' did NOT run: ${outcome.message}`);
     refused(c, outcome.cause);
-    return `AgentX System Error: ${outcome.message}`;
+    return `${NO_VERDICT}${outcome.message}`;
   }
 
   // The gateway keeps this key's posture and it enforces: a call set here to only watch is
@@ -763,8 +824,7 @@ async function decide(c: CallContext): Promise<unknown> {
   if (body.error === "AgentX Policy Violation") {
     const policy = String(body.policy_triggered || "Unknown Policy");
     if (c.posture === "audit") {
-      record(c, "WOULD_BLOCK", policy);
-      wouldHaveStopped(c, policy);
+      wouldHaveStopped(c, policy, record(c, "WOULD_BLOCK", policy));
       return c.run();
     }
     record(c, "CHALLENGED", policy);
@@ -818,10 +878,10 @@ async function decide(c: CallContext): Promise<unknown> {
       // Watching never changes a result (the tool's own `verify` is the developer's, and the one
       // exception), so a scrub becomes a record of what would have been
       // removed, as Python's audit release files it.
-      record(c, "WOULD_BLOCK", "Local DLP (PII scrub)");
+      const recorded = record(c, "WOULD_BLOCK", "Local DLP (PII scrub)");
       const said = asked.length ? pyList(asked.map((t) => stripControl(String(t)))) : "the sensitive identifier columns";
       out(`🔍 [AgentX SDK] Would have scrubbed ${said} from '${c.name}' output:`);
-      out(`   ${watchScope(c)}, so the result was returned unchanged and recorded. See it:  ${AUDIT_COMMAND}`);
+      out(`   ${watchScope(c)}, so the result was returned unchanged${recorded ? ` and recorded. See it:  ${AUDIT_COMMAND}` : ". It could not be recorded."}`);
       return c.run();
     }
     // Python's `_apply_scrub`: say what is honoured, name what is not, then redact the result.
@@ -847,7 +907,7 @@ async function decide(c: CallContext): Promise<unknown> {
 
   // A verdict-shaped body this client does not recognise. Never read as an allow.
   if (c.posture === "audit") {
-    err(`[AgentX] AUDIT: '${c.name}' could not be evaluated (${sanitizeDetail(String(body.message ?? status) || "no verdict in the reply")}). The call RAN and is recorded as a FAULT, not a detection. It is NOT in your audit findings. An unevaluated call is not a clean one; fix this before trusting the report.`);
+    err(`[AgentX] AUDIT: '${c.name}' could not be evaluated (${sanitizeDetail(String(body.message ?? status) || "no verdict in the reply")}). The call RAN and is counted as a FAULT, not a detection. It is NOT in your audit findings. An unevaluated call is not a clean one; fix this before trusting the report.`);
     record(c, "FAULT");
     return c.run();
   }
@@ -856,7 +916,7 @@ async function decide(c: CallContext): Promise<unknown> {
   err(`[AgentX] '${c.name}' did NOT run: the gateway's answer is not one this SDK knows (${why}).`);
   // A fixed label on the row: the gateway's own text is not written to the ledger.
   refused(c, "Unrecognised gateway answer");
-  return `AgentX System Error: ${why}`;
+  return `${NO_VERDICT}${why}`;
 }
 
 /**
@@ -927,13 +987,18 @@ export function agentxProtect<T extends WatchableTool>(tool: T, opts: ProtectOpt
     throw new TypeError(`verify on '${name}' cannot work: it is a generator, so nothing has happened yet when the call returns.`);
   }
   noteWrapped(name);
+  // `run`'s own stand-in (instrument.ts) has no code of the tool's to read: its `execute` only runs
+  // the call in flight, so reading it would fingerprint the stand-in, not the tool.
+  const standIn = (opts as { [STAND_IN]?: boolean })[STAND_IN] === true;
   // A tool a team rule names, changed since this project last ran it, says so once (toolChanges.ts).
-  noteToolChange(name, original);
+  if (!standIn) noteToolChange(name, original);
   // Which of the agent's keys this tool uses, as far as its own code says (credentials.ts).
-  const credentialRefs = linker(original);
+  const credentialRefs = standIn ? undefined : linker(original);
   const description = typeof tool.description === "string" ? tool.description : undefined;
   const execute = async function (this: unknown, ...callArgs: any[]) {
     const self = this;
+    // AGENTX_REQUIRE_CALL_KEY: a call outside any useKey() does not run (useKey.ts, rule 2).
+    checkCallKey(name);
     const key = resolveApiKey();
     // A retry's receipt comes out before anything reads the arguments: the ledger, the gateway
     // and the tool all see the call without it.
@@ -979,6 +1044,7 @@ export function agentxProtect<T extends WatchableTool>(tool: T, opts: ProtectOpt
     };
     return decide(c);
   };
+  markWrapped(execute);
   const copy = Object.create(Object.getPrototypeOf(tool), Object.getOwnPropertyDescriptors(tool));
   Object.defineProperty(copy, "execute", { value: execute, writable: true, configurable: true, enumerable: true });
   // WHAT THE MODEL IS HANDED IS WHAT IS CLEANED. Without `toModelOutput` the AI SDK hands the model

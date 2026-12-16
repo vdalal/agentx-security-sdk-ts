@@ -8,6 +8,24 @@ Wrap a tool in one line. Every call it makes is recorded on your machine, and on
 the report. Wrap with `agentxProtect` and add an AgentX key, and the calls your rules forbid are
 stopped before they run.
 
+### New in 0.2.13
+
+- **`run`: no code change.** `npx @agentx-core/security-sdk run node agent.js` starts your agent with
+  every tool call it makes through MCP, the Vercel AI SDK, LangChain.js or LangGraph.js recorded, and,
+  with an AgentX key, checked by your gateway before it runs. Needs Node 22.15 or newer for an
+  ES-module app (older Node sees CommonJS apps only, and says so).
+- **A free key in about a minute.** With no key, `run` asks once whether to get one: it prints a link,
+  you sign up in the browser, and the key comes back to the terminal, never shown, saved in
+  `~/.agentx/credentials` (only you can read it) if you say yes. `npx @agentx-core/security-sdk key`
+  does it on purpose.
+- **CI**: `run --fail-on-catch` exits 1 when the run caught a call (`--fail-on-catch=stopped`: only
+  calls stopped, or that would have been), and prints one line saying what broke a rule. A run that
+  recorded no call fails too, since nothing was checked; add `--allow-no-calls` for an agent that
+  makes none.
+- **`useKey(key, fn)`**: one AgentX key per customer, for the calls inside `fn`.
+- **`audit` lists each `turn()`**: its calls, what its record holds and what it does not, and the team
+  rules the agent was told in it. `evidence` adds those turns to the file.
+
 ### New in 0.2.12
 
 - **The line printed when your program ends, and the report, use the words on agentx-core.com**: a call
@@ -29,6 +47,18 @@ stopped before they run.
 npm install @agentx-core/security-sdk
 ```
 
+No code change: start your agent through `run`, and its tool calls through MCP, the Vercel AI SDK,
+LangChain.js and LangGraph.js are recorded, and checked when you have a key.
+
+```bash
+npx @agentx-core/security-sdk run node agent.js
+```
+
+Want to see first which of your tools could do damage? `npx @agentx-core/scan .` reads your code,
+needs no key and makes no network call.
+
+Or wrap the tools yourself, in one line:
+
 ```ts
 import { generateText } from "ai";
 import { agentxWatchAll } from "@agentx-core/security-sdk";
@@ -43,7 +73,8 @@ const result = await generateText({
 A tool is an object with an `execute` function, such as a Vercel AI SDK `tool()`. A plain function
 cannot be wrapped: from JavaScript, wrapping one throws an error that shows the shape to pass, and in
 TypeScript it does not compile. From JavaScript, an object with no `execute` but some other function,
-such as a LangChain.js tool, comes back unwrapped and prints a warning. One with an `inputSchema`
+such as a LangChain.js tool, comes back unwrapped and prints a warning (start the agent with `run`
+instead: it checks LangChain.js tools with no wrapping). One with an `inputSchema`
 counts as a client-side or provider tool: it comes back unwrapped and prints nothing.
 
 Then, from the folder your agent ran in:
@@ -323,7 +354,10 @@ What each answer does, which is what the Python SDK does:
   your code the policy, the receipt, the challenge and the safer way as fields.
 - **Held for a person:** the call waits, asking every 3 seconds, up to
   `AGENTX_HITL_TIMEOUT_SECONDS` (default 600). Approved, the tool runs. Denied, dismissed or
-  not decided in time, it does not run and the model is told why. Replaced by a later retry of
+  not decided in time, it does not run, the model is told why, and `isBlock(result)` is true (up to
+  0.2.12 it was false). `blockDetails(result)` is null for it: there is nothing to retry. So too when the
+  gateway refuses the key or cannot be used: the tool does not run, `isBlock(result)` is true, and
+  `isNoVerdict(result)` says it is this, not something to change in the call. Replaced by a later retry of
   the same payment (below), it stops waiting, does not run, and the model is told the later call
   carries the payment. Answer it from your terminal (below).
 - **A runaway loop:** with blocking on, `AgentXCircuitBreakerTripped` is thrown and the call is
@@ -355,8 +389,8 @@ What each answer does, which is what the Python SDK does:
 - **Too many calls in a window:** a team rule that counts calls, such as at most 20 invites an
   hour per account (the Python package's CLI, from `pip install agentx-security-sdk`:
   `agentx rule add --tool send_invite --at-most 20 --per 1h --by account --why "..."`, then
-  `agentx rule push`). One rule can name more than one tool, and calls to all of them share one
-  count. Past the limit the gateway stops
+  `agentx rule push`). A rule over several tools, sharing one count, also names the words every
+  counted call contains. Past the limit the gateway stops
   the call and says when the next can run; `blockDetails(result).retryAfter` holds that UTC time.
   A stopped call does not count.
 - **A tool a team rule names changes:** the SDK says so once on stderr, so you can check the rule
@@ -440,7 +474,8 @@ app.post("/chat", (req, res, next) => agentxSession(async () => {
 
 With a key, `agentxProtect` blocks by default. `AGENTX_POSTURE=audit` (or `posture: "audit"`
 on one tool) watches instead: the gateway still says what it would have stopped or changed, the tool runs,
-and the report counts it. The tool's own option beats the variable.
+and the report counts it. The tool's own option beats the variable. A hosted key already set to enforce
+also needs setting to watch at agentx-core.com/app; until then its calls are still stopped.
 
 The record and the report work the same as with `agentxWatch`, plus what the gateway decided:
 

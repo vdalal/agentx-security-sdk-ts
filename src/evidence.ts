@@ -9,11 +9,13 @@
  */
 import type { Io } from "./cli";
 import {
-  commandRequest, resolveAdminKey, resolveApiKey, resolveGatewayUrl, sanitizeDetail,
+  commandRequest, keyFingerprint, resolveAdminKey, resolveApiKey, resolveGatewayUrl, sanitizeDetail,
   unusableGatewayUrl, type GatewayConfig,
 } from "./gateway";
 import * as fs from "fs";
 import { localDay, plural } from "./report";
+import { readLedger, ledgerPath } from "./ledger";
+import { evidenceTurns } from "./turns";
 
 export const EVIDENCE_COMMAND = "npx @agentx-core/security-sdk evidence";
 const SCHEMA = "agentx.evidence/2";
@@ -127,6 +129,28 @@ export async function evidence(args: string[], io: Io): Promise<number> {
     return check?.result === "matches" ? 0 : 1;
   }
 
+  // The turns this machine's agent ran (turns.ts), which only this machine's record holds: the
+  // gateway never sees a turn's request or reply. Added beside the gateway's own lists, and said to
+  // be this machine's, never mixed into them. Nothing is added when no call belongs to a turn.
+  // Only the calls made under THIS key: one process can file calls under many (useKey, one key per
+  // customer), and this file is one key's. A call recorded with no key, or before calls carried
+  // the key's fingerprint, is left out, as is every call when the file is fetched with an admin key.
+  let localTurns: Record<string, unknown>[] = [];
+  try {
+    const read = readLedger(ledgerPath(e));
+    const mine = keyFingerprint(key);
+    localTurns = evidenceTurns({ ...read, rows: read.rows.filter((r) => r.kf === mine) });
+  } catch {
+    localTurns = [];
+  }
+  if (localTurns.length && !("turns" in doc)) {
+    doc.turns = localTurns;
+    doc.turns_note = "From this machine's own record (the ledger and the run file beside it), not your gateway's: "
+      + "each turn (one request) with calls made here under this key, those calls, what its record holds and what it "
+      + "does not, and why, and the team rules the agent was told in it (ids and versions only). Calls made with no "
+      + "key, under another key, or recorded before @agentx-core/security-sdk 0.2.13 are not listed.";
+  }
+
   // C1 control characters are not escaped by JSON.stringify, and a server-chosen tool name can
   // carry one: written raw, `cat` of the file would run it as a terminal code (as Python's).
   const text = JSON.stringify(doc, null, 2).replace(/[\u0080-\u009f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
@@ -153,6 +177,7 @@ export async function evidence(args: string[], io: Io): Promise<number> {
   say(`Wrote ${path}: ${plural(rules, "rule")} in force, ${off} off, ${calls}.`);
   const covered = coverageLine(doc);
   if (covered) say(sanitizeDetail(covered, 300));
+  if (Array.isArray(doc.turns) && doc.turns === localTurns) say(`It also lists ${plural(localTurns.length, "turn")} from this machine's own record.`);
   // The one value the reader is told to keep and check later, so it is printed, not left at the
   // bottom of the file.
   if (typeof doc.record_head === "string" && doc.record_head) {

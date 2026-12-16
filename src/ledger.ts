@@ -51,6 +51,10 @@ export interface CallRow {
   turn?: string;
   /** The model the running turn named (`turn(..., fn, { model })`). */
   model?: string;
+  /** The `run --fail-on-catch` run that made it (AGENTX_RUN_ID; the Python ledger's `run_id`). Absent outside that mode. */
+  runId?: string;
+  /** The key the call went out under, as `keyFingerprint` (gateway.ts), never the key. Absent with no key, and on rows written before it. */
+  kf?: string;
   /** What the tool returned, as its shape only: merged in from its result line by the reader. */
   result?: ResultShape;
   /**
@@ -163,13 +167,21 @@ export interface LinksRow {
  * the text of a gateway stop. Ids and versions only, never a rule's words. A reader that knows nothing
  * of this kind skips it. Trimmed with the calls, by the same days and rows.
  */
+/** How a rule reached the agent: the Python ledger's four routes (`db.EXPOSURE_ROUTES`), one list. */
+export const TOLD_ROUTES = ["system_prompt", "stop", "instructions", "session_message"] as const;
+export type ToldRoute = (typeof TOLD_ROUTES)[number];
+
 export interface ToldRow {
   k: "told";
   ts: number;
-  /** "system_prompt" (handed to the code by `rulesForAgent()`) or "stop" (in a stop's text). */
-  route: "system_prompt" | "stop";
-  /** "exact": AgentX put the text in front of the agent, or handed it to the code that does. */
-  how: "exact";
+  /**
+   * "system_prompt" (handed to the code by `rulesForAgent()`) or "stop" (in a stop's text); the
+   * Python ledger's other two, "instructions" and "session_message", belong to an instructions-file
+   * export neither SDK writes yet, and are read here when it does (`TOLD_ROUTES`).
+   */
+  route: ToldRoute;
+  /** "exact": AgentX put the text in front of the agent, or handed it to the code that does; "in_file": it was in a file the agent loads. */
+  how: "exact" | "in_file";
   rules: { id: string; ver?: string }[];
   trace?: string;
   turn?: string;
@@ -210,8 +222,50 @@ export function appendCall(row: CallRow, file: string = ledgerPath()): { created
   const created = !fs.existsSync(file);
   const told = pendingTold;
   pendingTold = [];
-  fs.appendFileSync(file, [...told, row].map((r) => JSON.stringify(r) + "\n").join(""), "utf8");
+  try {
+    // `AGENTX_TS_LEDGER_PATH=records/acme.jsonl` with no `records` folder recorded nothing.
+    if (created) fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, [...told, row].map((r) => JSON.stringify(r) + "\n").join(""), "utf8");
+  } catch (e) {
+    // What the agent was told waits for the next write that lands.
+    pendingTold = [...told, ...pendingTold];
+    noteLost(file, e);
+    throw e;
+  }
+  written += 1;
+  noteLanded();
   return { created };
+}
+
+let written = 0;
+
+/** How many call rows this process has written: whether one call's row landed is whether this moved. */
+export function callRowsWritten(): number {
+  return written;
+}
+
+// Each outage speaks for itself, as in Python (`db._note_lost`): said when writes start to fail and,
+// with how many calls are missing, when one lands again.
+let outage = 0;
+
+function say(line: string): void {
+  try {
+    process.stderr.write(line + "\n");
+  } catch {
+    /* nor a closed stderr */
+  }
+}
+
+function noteLost(file: string, e: unknown): void {
+  outage += 1;
+  if (outage === 1) say(`⚠️ [AgentX SDK] Could not write to the local record, ${file} (${e instanceof Error ? e.message : String(e)}). Your tools still run, but their calls are not recorded until this is fixed.`);
+}
+
+function noteLanded(): void {
+  if (!outage) return;
+  const lost = outage;
+  outage = 0;
+  say(`✅ [AgentX SDK] The local record can be written again. ${lost === 1 ? "1 entry is" : `${lost} entries are`} missing from it.`);
 }
 
 /** Append a call's result shape. Never creates the file (its call row did), never throws. */
@@ -318,14 +372,15 @@ function parseLines(text: string): { rows: CallRow[]; dropped: number; rosters: 
     } else if (r && r.k === "blank" && typeof r.cid === "string" && typeof r.note === "string" && r.note) {
       if (!blanks.has(r.cid)) blanks.set(r.cid, r.note);
     } else if (r && r.k === "told" && typeof r.ts === "number" && Array.isArray(r.rules)
-      && (r.route === "system_prompt" || r.route === "stop")) {
+      && typeof r.route === "string" && (TOLD_ROUTES as readonly string[]).includes(r.route)) {
       const rules = (r.rules as unknown[])
         .map((x) => x as { id?: unknown; ver?: unknown } | null)
         .filter((x) => !!x && typeof x === "object" && typeof x.id === "string")
         .map((x) => ({ id: String(x!.id), ...(typeof x!.ver === "string" ? { ver: x!.ver } : {}) }));
       if (rules.length) {
         told.push({
-          k: "told", ts: r.ts, route: r.route, how: "exact", rules,
+          // "in_file": the rule was in a file the agent loads, which AgentX cannot see it read (Python `EXPOSURE_HOW`).
+          k: "told", ts: r.ts, route: r.route as ToldRoute, how: r.how === "in_file" ? "in_file" : "exact", rules,
           ...(typeof r.trace === "string" && r.trace ? { trace: r.trace } : {}),
           ...(typeof r.turn === "string" && r.turn ? { turn: r.turn } : {}),
         });
@@ -349,6 +404,8 @@ function parseLines(text: string): { rows: CallRow[]; dropped: number; rosters: 
         ...(typeof r.trace === "string" && r.trace ? { trace: r.trace } : {}),
         ...(typeof r.turn === "string" && r.turn ? { turn: r.turn } : {}),
         ...(typeof r.model === "string" && r.model ? { model: r.model } : {}),
+        ...(typeof r.runId === "string" && r.runId ? { runId: r.runId } : {}),
+        ...(typeof r.kf === "string" && r.kf ? { kf: r.kf } : {}),
         // A trimmed ledger carries the result inside its call row.
         ...(r.result && typeof r.result === "object" && typeof r.result.ok === "boolean" ? { result: resultShape(r.result) } : {}),
         ...(typeof r.blankNote === "string" && r.blankNote ? { blankNote: r.blankNote } : {}),

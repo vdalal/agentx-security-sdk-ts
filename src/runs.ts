@@ -19,8 +19,9 @@
  * The run id is random and new on each turn. The ledger never holds the task's own id: the
  * developer chose it, and it can be a ticket number or an address.
  */
-import { AsyncLocalStorage } from "async_hooks";
+import { processStore } from "./processStore";
 import * as fs from "fs";
+import { dirname } from "path";
 import { ledgerPath } from "./ledger";
 import { warnOnce } from "./gateway";
 import { kept } from "./keep";
@@ -47,7 +48,9 @@ interface Current {
   model?: string;
 }
 
-const current = new AsyncLocalStorage<Current | null>();
+// One store per process, not per copy (processStore.ts): a turn the app's copy opened is the one run's
+// copy records the call in.
+const current = processStore<Current | null>("turn/v1");
 
 function newId(): string {
   const g = globalThis as { crypto?: { randomUUID?: () => string } };
@@ -99,6 +102,8 @@ function write(entry: Record<string, unknown>, file: string = runFilePath()): vo
     } else {
       warnOnce("run-file", `[AgentX] Keeping the request, the agent's reply and each call's argument names in ${file}, for 'agentx match'. On this machine only; nothing is sent anywhere.`);
     }
+    // A turn's first line comes before its first call, so the ledger has not made the folder yet.
+    if (!fs.existsSync(file)) fs.mkdirSync(dirname(file), { recursive: true });
     fs.appendFileSync(file, JSON.stringify(entry) + "\n", "utf8");
     if (fs.statSync(file).size > MAX_RUN_FILE_BYTES) cutRunFile(file);
   } catch {

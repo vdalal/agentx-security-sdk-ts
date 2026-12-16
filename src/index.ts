@@ -2,10 +2,11 @@ export { agentxWatch, agentxWatchAll } from "./wrap";
 export type { WatchableTool, WatchOptions } from "./wrap";
 export type { Action, TargetClass } from "./shape";
 export {
-  agentxProtect, agentxProtectAll, isBlock, isUnconfirmed, blockDetails, recordSpend, startSecureSession, agentxSession,
+  agentxProtect, agentxProtectAll, isBlock, isNoVerdict, isUnconfirmed, blockDetails, recordSpend, startSecureSession, agentxSession,
   AgentXCircuitBreakerTripped,
 } from "./protect";
 export type { ProtectOptions, BlockDetails } from "./protect";
+export { useKey, AgentXKeyError } from "./useKey";
 export { turn, Turn } from "./runs";
 export type { TurnOptions, ReplyOptions } from "./runs";
 export { rulesForAgent } from "./rulesForAgent";

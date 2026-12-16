@@ -18,10 +18,11 @@ import { appendCall, appendKeys, appendResult, appendRoster, ledgerPath, readLed
 import { beginCall, callRaised, callReadBack, callReturned, callStarted, currentModel, currentRun, setTraceProvider, type Effect, type PendingCall, type ReadBack } from "./runs";
 import { readNovelty, advanceMark, sessionNoveltyLine, noveltyPath } from "./novelty";
 import * as pulse from "./pulse";
-import { callEnvironment, resolveApiKey, resolvePosture } from "./gateway";
+import { callEnvironment, keyFingerprint, resolveApiKey, resolvePosture } from "./gateway";
 import { AUDIT_COMMAND, DID_NOT_RUN, plural } from "./report";
 import { noteToolChange } from "./toolChanges";
 import { held, linker, type KeyUse } from "./credentials";
+import { processValue } from "./processStore";
 
 // The keys on this machine's ledger (`agentx-ts` report), once per process per agent and per tool,
 // never per call: written right after a call's own row, so the ledger exists. Never throws.
@@ -345,6 +346,13 @@ export function noteWrapped(name: string): void {
   try { session.wrapped.add(name); } catch { /* the roster is never worth a failed wrap */ }
 }
 
+// Every call this process recorded, whichever copy of this package did (processStore.ts): under `run`
+// the app's own wrapped tools are recorded by the app's copy, and run's says at exit whether there were any.
+const recorded = processValue("calls/v1", () => ({ calls: 0 }));
+export function recordedCalls(): number {
+  return recorded.calls;
+}
+
 /**
  * Count and record one call. `agentxWatch` calls it for every call; `agentxProtect` calls it with
  * the gateway's verdict. A ledger write that fails is swallowed here, and the call's id still comes
@@ -353,6 +361,7 @@ export function noteWrapped(name: string): void {
 export function recordCall(name: string, args: unknown, description: string | undefined, opts: WatchOptions, verdict?: CallVerdict, links?: () => KeyUse[] | undefined): string {
   installHooks();
   session.totalCalls += 1;
+  recorded.calls += 1;
   session.toolNames.add(name);
   if (verdict) session.verdicts.set(verdict.status, (session.verdicts.get(verdict.status) ?? 0) + 1);
   if (!verdict || verdict.posture === "audit") {
@@ -521,6 +530,10 @@ function record(name: string, args: unknown, description: string | undefined, op
   const trace = sessionOf();
   const turn = currentRun();
   const model = currentModel();
+  // Set by `run --fail-on-catch` for its command (runCi.ts), so the run counts its own catches.
+  const runId = (process.env.AGENTX_RUN_ID ?? "").trim().slice(0, 64);
+  // Which key this call went out under, one-way: a file made for one key lists only its calls.
+  const key = resolveApiKey();
   const row: CallRow = {
     k: "call",
     ts: Date.now(),
@@ -535,6 +548,8 @@ function record(name: string, args: unknown, description: string | undefined, op
     ...(trace ? { trace } : {}),
     ...(turn ? { turn } : {}),
     ...(model ? { model } : {}),
+    ...(runId ? { runId } : {}),
+    ...(key ? { kf: keyFingerprint(key) } : {}),
   };
   const file = ledgerPath();
   const { created } = appendCall(row, file);
@@ -648,6 +663,22 @@ export function warnIfNotWrapped(tool: unknown, wrapper: string, name?: string):
 }
 
 /**
+ * On every `execute` this package wraps, so `agentx run` never checks a call twice. A global
+ * symbol: an app's own copy of the package and the copy `npx` runs both read it.
+ */
+export const WRAPPED = Symbol.for("agentx.wrapped");
+
+/** True when `fn` is an `execute` that `agentxWatch` or `agentxProtect` made. */
+export function isWrapped(fn: unknown): boolean {
+  return typeof fn === "function" && (fn as unknown as Record<symbol, unknown>)[WRAPPED] === true;
+}
+
+export function markWrapped<F extends Function>(fn: F): F {
+  Object.defineProperty(fn, WRAPPED, { value: true });
+  return fn;
+}
+
+/**
  * Wrap one tool. Returns a new object with the same shape; the original is not mutated.
  */
 export function agentxWatch<T extends WatchableTool>(tool: T, opts: WatchOptions = {}): T {
@@ -676,6 +707,7 @@ export function agentxWatch<T extends WatchableTool>(tool: T, opts: WatchOptions
     }
     return observeResult(cid, () => original.apply(this, callArgs));
   };
+  markWrapped(execute);
   // The copy keeps the tool's prototype and every own property, so a class-based tool whose
   // `execute` calls `this.query(...)` still finds it: the SDK invokes `wrapped.execute`, so
   // `this` inside the original is this copy.

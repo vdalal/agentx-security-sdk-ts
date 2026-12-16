@@ -14,6 +14,7 @@
 import { SURFACE_LABELS, CLASS_OTHER, type TargetClass } from "./shape";
 import { RETENTION_DAYS, RETENTION_MAX_ROWS, type CallRow, type LedgerRead } from "./ledger";
 import { sdkVersion } from "./pulse";
+import { turnsLines } from "./turns";
 import { DEV_ENVIRONMENTS, refOf } from "./credentials";
 
 /** The wire-format version of `--json`. Its own namespace: this package versions independently of the Python `agentx.audit/1`. */
@@ -542,6 +543,13 @@ export function renderTools(read: LedgerRead, opts: ViewOptions = {}, novelty: r
   if (unknownSurface) {
     out.push("  A dash under SURFACE means we could not tell what that tool touches.");
     out.push("");
+  }
+  // Each turn (one request, its calls, what the record holds for it), as on the Python screen;
+  // silent until a call belongs to one. A fault costs this section only.
+  try {
+    out.push(...turnsLines(read));
+  } catch {
+    /* the section, not the screen */
   }
   // Context after the table: the server's whole menu and the keys the agent held.
   const context = [...rosterLine(read), ...keysLines(read)];

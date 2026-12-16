@@ -376,8 +376,8 @@ export function showNotice(state: PulseState, file: string = stateFile(), write:
     const rule = "─".repeat(60);
     write(
       `\n${rule}\n` +
-      " AgentX shares ANONYMOUS usage by default: SDK version, OS, and call\n" +
-      " COUNTS only. Never your code, your arguments, or your data.\n" +
+      " AgentX shares an ANONYMOUS usage signal by default, such as the\n" +
+      " SDK version, OS and counts. Never your code, arguments, or data.\n" +
       " Opt out anytime:  AGENTX_TELEMETRY=off\n" +
       " Questions or feedback: founders@agentx-core.com\n" +
       `${rule}\n`,
