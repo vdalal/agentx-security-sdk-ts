@@ -20,6 +20,47 @@ import { ruleSafeAlternatives } from "./rulesForAgent";
 export { HOLDS_COMMAND };
 const RULE = "=".repeat(75);
 const VERDICTS: Record<string, string> = { approve: "APPROVED", deny: "DENIED", dismiss: "DISMISSED" };
+/** How long `holds` waits for the gateway, in seconds: Python's `team_rules._PATIENT_TIMEOUT` answer wait. */
+export const WAIT_S = 30;
+let waitS = WAIT_S;
+let stillWaitingMs = 3000;
+/** TEST ONLY: shorter waits. */
+export function __setHoldsWaitForTests(seconds: number, sayAfterMs: number): void {
+  waitS = seconds;
+  stillWaitingMs = sayAfterMs;
+}
+
+/** True when the request went out and no answer came in time: it may have arrived. */
+const noAnswer = (a: CommandAnswer) => "failed" in a && a.failed.startsWith("no answer within");
+
+/** Whether this command has said it is waiting: a command that asks twice says it once. Reset by `holds()`. */
+let saidWaiting = false;
+
+/** From now until the returned function is called, one line on stderr if the wait gets long, once per command. */
+function sayWhileWaiting(io: Io): () => void {
+  const timer = setTimeout(() => {
+    if (saidWaiting) return;
+    saidWaiting = true;
+    io.err("   Still waiting for your gateway...");
+  }, stillWaitingMs);
+  return () => clearTimeout(timer);
+}
+
+/**
+ * One request with the patient wait, one line on stderr when it is long (Python's `_patiently`).
+ * `askAgain`: a read with no answer is asked once more; never a send, which may have arrived.
+ */
+async function patiently(io: Io, cfg: GatewayConfig, method: "GET" | "POST", route: string, body?: unknown,
+  askAgain = false): Promise<CommandAnswer> {
+  const stop = sayWhileWaiting(io);
+  try {
+    const first = await commandRequest(cfg, method, route, body, waitS);
+    return askAgain && noAnswer(first) ? await commandRequest(cfg, method, route, body, waitS) : first;
+  } finally {
+    stop();
+  }
+}
+
 /** Python's `_REFUSAL_DETAIL_MAX`: how much of a gateway's refusal is printed. */
 const DETAIL_MAX = 600;
 
@@ -54,6 +95,7 @@ function incidentsOf(a: CommandAnswer): Record<string, unknown>[] | null {
 }
 
 export async function holds(args: string[], io: Io): Promise<number> {
+  saidWaiting = false;
   const e = io.env ?? process.env;
   const sub = (args[0] ?? "list").toLowerCase();
   // An own key only: `in` also matches `constructor` and `__proto__`, which survive the lowercasing (review).
@@ -103,7 +145,7 @@ export async function holds(args: string[], io: Io): Promise<number> {
     // any receipt. Dismiss clears any item, as the dashboard's does.
     let seen: string | undefined;     // the status the list showed: undefined = not seen
     if (sub !== "dismiss") {
-      const rows = incidentsOf(await commandRequest(cfg, "GET", "/v1/incidents"));
+      const rows = incidentsOf(await patiently(io, cfg, "GET", "/v1/incidents"));
       if (rows) {
         const row = rows.find((r) => r.receipt_id === receipt);
         if (row && row.status === "REPLACED") {
@@ -123,8 +165,15 @@ export async function holds(args: string[], io: Io): Promise<number> {
         seen = row ? String(row.status) : undefined;
       }
     }
-    const answer = await commandRequest({ ...cfg, key: adminKey ?? key }, "POST",
+    const answer = await patiently(io, { ...cfg, key: adminKey ?? key }, "POST",
       `/v1/incidents/${encodeURIComponent(receipt)}/resolve`, { status: VERDICTS[sub] });
+    if ("failed" in answer && !answer.neverSent) {
+      // No reply, and the request may have arrived (a timeout, a connection dropped after sending): the
+      // gateway may have taken it (Python's `_unreached`).
+      io.out(`\n❌ Your gateway at ${cfg.url} did not finish answering, so whether it took the answer is not known (${HOLDS_COMMAND} says): ${answer.failed}`);
+      io.out(RULE);
+      return 1;
+    }
     if ("failed" in answer) {
       io.out(`\n❌ Your gateway at ${cfg.url} could not be reached (${answer.failed}), so the call was not answered.`);
       io.out(RULE);
@@ -161,7 +210,7 @@ export async function holds(args: string[], io: Io): Promise<number> {
     return 0;
   }
 
-  const listed = await commandRequest(cfg, "GET", "/v1/incidents");
+  const listed = await patiently(io, cfg, "GET", "/v1/incidents", undefined, true);
   if ("failed" in listed) {
     io.out(`\n❌ Could not reach your gateway at ${cfg.url}: ${listed.failed}`);
     io.out(RULE);
@@ -180,7 +229,15 @@ export async function holds(args: string[], io: Io): Promise<number> {
     return 0;
   }
   // The safe alternative of each team rule that held a row, read only when one did.
-  const alts = rows.some((r) => holdRuleId(r)) ? await ruleSafeAlternatives(address, key) : new Map<string, string>();
+  let alts = new Map<string, string>();
+  if (rows.some((r) => holdRuleId(r))) {
+    const stop = sayWhileWaiting(io);
+    try {
+      alts = await ruleSafeAlternatives(address, key, waitS);
+    } finally {
+      stop();
+    }
+  }
   io.out(`\n⏸️  ${plural(rows.length, "call")} waiting for your answer, newest first${zonePhrase()}:`);
   for (const r of rows) {
     io.out(`\n   ${stripControl(String(r.receipt_id))}   ${when(r.created_at)}`);

@@ -49,7 +49,7 @@ it), agentx run uses it when neither your shell nor your project's .env sets AGE
 /** Said by the key command when the shell, else the project's .env, already sets a key (Python's key_step.py, word for word). */
 export const SHELL_KEY_WINS = "Your shell already sets AGENTX_API_KEY, so agentx run uses that key here, not one from this command.";
 export const ENV_KEY_WINS = "Your project's .env already sets AGENTX_API_KEY, so agentx run uses that key here, not one from this command.";
-export const ENV_KEY_ANYWAY = "Get another key for this computer anyway? An email can get one key a day. [y/N] ";
+export const ENV_KEY_ANYWAY = "Get another key for this computer anyway? An email can get three keys a day. [y/N] ";
 
 /** `npx @agentx-core/security-sdk key`: the key step on purpose, with no question first. */
 export async function keyCommand(argv: string[], io: RunIo, env: NodeJS.ProcessEnv = process.env, deps: RunKeyDeps = { interactive: !!process.stdin.isTTY && !!process.stderr.isTTY }): Promise<number> {
@@ -65,7 +65,7 @@ export async function keyCommand(argv: string[], io: RunIo, env: NodeJS.ProcessE
   const own = deps.keyIo ? undefined : terminalKeyIo(io);
   try {
     // A key the shell or the project's .env sets wins in agentx run, the shell's first, so a key got here
-    // would go unused there, and it spends this email's key for the day: said, and asked, first.
+    // would go unused there, and it spends one of this email's three keys for the day: said, and asked, first.
     const wins = (env.AGENTX_API_KEY ?? "").trim() ? SHELL_KEY_WINS : projectDotenvHasKey(deps.cwd) ? ENV_KEY_WINS : undefined;
     if (wins) {
       io.err(wins);

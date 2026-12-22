@@ -21,16 +21,17 @@
  *    caller passes `receipt_id=` (see `takeReceipt`). Only a receipt this process handed out is
  *    taken; any other `receipt_id` is the tool's own argument and is left alone.
  */
+import { createHash } from "crypto";
 import { processStore, processValue } from "./processStore";
 import {
   buildPayload, callEnvironment, cleanVerdict, expireHold, flattenQuery, stripControl, gatewayAnswered, getStatus, hitlTimeoutSeconds, maxCognitiveTurns,
   noVerdictWords, postEvaluate, resolveApiKey, resolveFailMode, resolveGatewayUrl, resolvePosture,
   sanitizeDetail, warnOnce, watchSource, HITL_POLL_INTERVAL_S, type GatewayConfig, type Posture,
 } from "./gateway";
-import { checkCallKey, setRunStarter } from "./useKey";
+import { checkCallKey, currentCallKey, setRunStarter } from "./useKey";
 import { markWrapped, noteBlock, noteGateway, noteHold, noteReadBack, noteWrapped, observeResult, recordCall, refusePlainFunction, setSessionProvider, warnIfNotWrapped, type WatchableTool, type WatchOptions } from "./wrap";
 import { appendBlankNote, appendUnconfirmed, callRowsWritten } from "./ledger";
-import { errorName } from "./runs";
+import { errorName, setTurnSession } from "./runs";
 import { AUDIT_COMMAND, HOLDS_COMMAND } from "./report";
 import { noteToolChange } from "./toolChanges";
 import { recordTeamRuleStop } from "./rulesForAgent";
@@ -336,21 +337,67 @@ interface Spend {
   reportedCostUsd: number;
   /** The fallback: a quarter of the characters sent, per call (Python `auto_tokens_estimate`). */
   estimatedTokens: number;
+  /** The part of reportedTokens a copy that counts per session also filed under a session (0.2.14 on). */
+  reportedViaSessions?: number;
 }
 const newSpend = (): Spend => ({ reportedTokens: 0, reportedCostUsd: 0, estimatedTokens: 0 });
 
 // One store per process, not per copy (processStore.ts): a session the app's copy opened is the one
 // run's copy files the call under.
-const traces = processStore<{ trace: string; spend: Spend }>("session/v1");
+// `by`: what started it when the app did not, a `turn()` or a `useKey` block. Absent: the app's own.
+interface Session {
+  trace: string;
+  spend: Spend;
+  by?: "turn" | "key";
+  /** The conversation id the running turn was given: a `useKey` block inside it finds that conversation under its key. */
+  conversation?: string;
+}
+const traces = processStore<Session>("session/v1");
+/**
+ * The session of each conversation a `turn()` named, least recently used first (Python
+ * `runs._conversations`). In memory only, and the id is never sent anywhere.
+ */
+const conversations = processValue("conversations/v1", () => new Map<string, string>());
+export const MAX_CONVERSATIONS = 1000;
 // Spend belongs to the run, as the trace does: inside `agentxSession` it is that session's,
 // outside one it is the process's (a Python process keeps one total for the same reason). The
 // process's own run, its spend, and whether the developer said where runs begin are one object per
-// process (processStore.ts), so a `recordSpend` or `startSecureSession` made through the app's copy
+// process (processStore.ts), so a `recordSpend` or `newSession` made through the app's copy
 // reaches the protect() run's copy installed: else the budget ceiling never sees the reported spend.
 const proc = processValue("process/v1", () => ({ trace: "", spend: newSpend(), runSaid: false }));
 
 function currentSpend(): Spend {
   return traces.getStore()?.spend ?? proc.spend;
+}
+
+/**
+ * The tokens the gateway's budget ceiling reads are the SESSION's (since 0.2.14; Python
+ * `_session_tokens_of`): session (trace) -> its reported and estimated tokens, the most recently used last,
+ * at most SESSION_TOKENS_KEPT (a dropped one starts again at 0, as a dropped conversation does). One total
+ * per process would hold every customer on a server once their sum passed the ceiling. The dollar total
+ * stays the run's `Spend`.
+ */
+interface Tokens { reported: number; estimated: number }
+const sessionTokens = processValue("session-tokens/v1", () => new Map<string, Tokens>());
+export const SESSION_TOKENS_KEPT = 1000;
+
+function tokensOf(trace: string): Tokens {
+  const mine = sessionTokens.get(trace) ?? { reported: 0, estimated: 0 };
+  sessionTokens.delete(trace);
+  sessionTokens.set(trace, mine); // put back last: now the most recently used
+  for (const oldest of sessionTokens.keys()) {
+    if (sessionTokens.size <= SESSION_TOKENS_KEPT) break;
+    sessionTokens.delete(oldest);
+  }
+  return mine;
+}
+
+/** The run in force, read without the "one run for the whole process" line (as the ledger reads it). */
+function runTrace(): string {
+  const have = traces.getStore();
+  if (have) return have.trace;
+  if (!proc.trace) proc.trace = newId();
+  return proc.trace;
 }
 
 /**
@@ -366,12 +413,20 @@ function currentSpend(): Spend {
  */
 export function recordSpend(tokens: number = 0, costUsd: number = 0): void {
   const s = currentSpend();
-  if (Number.isFinite(tokens) && tokens) s.reportedTokens += Math.trunc(tokens);
+  if (Number.isFinite(tokens) && tokens) {
+    s.reportedTokens += Math.trunc(tokens);
+    // What this copy counted per session too, so a report from an older copy of the SDK on the same run
+    // (one that writes reportedTokens only) can be told apart in decide().
+    s.reportedViaSessions = (s.reportedViaSessions ?? 0) + Math.trunc(tokens);
+    // And to the session in force, which is what the ceiling reads: call it inside the turn whose
+    // model call it was.
+    tokensOf(runTrace()).reported += Math.trunc(tokens);
+  }
   if (Number.isFinite(costUsd) && costUsd) s.reportedCostUsd += costUsd;
 }
 
 // `proc.runSaid`: set once the developer starts a run themselves outside `agentxSession`
-// (`startSecureSession`): they have said where runs begin, so the "one run for the whole process"
+// (`newSession`): they have said where runs begin, so the "one run for the whole process"
 // line is no longer true.
 
 function currentTrace(): string {
@@ -379,7 +434,7 @@ function currentTrace(): string {
   if (have) return have.trace;
   if (!proc.trace) proc.trace = newId();
   if (!proc.runSaid) warnOnce("process-run",
-    "[AgentX] Calls outside agentxSession share one run for this whole process, so your gateway's loop and repeat checks see them together. Right for a script. On a server, wrap each request: agentxSession(async () => { ... }).");
+    "[AgentX] Calls outside agentxSession share one run for this whole process, so your gateway's loop and repeat checks see them together. Right for a script. On a server, give each request a turn() with its conversation's id, or wrap each conversation: agentxSession(async () => { ... }).");
   return proc.trace;
 }
 
@@ -393,19 +448,35 @@ setSessionProvider(() => {
   return proc.trace;
 });
 
-/** Start a new run: inside `agentxSession`, for that session; outside one, for the process (Python `start_secure_session`). Returns the id. */
-export function startSecureSession(): string {
+/**
+ * Start a new run: inside `agentxSession`, for that session; outside one, for the process (Python
+ * `new_session`). Returns the id.
+ *
+ * Most apps need neither this nor anything else: `turn()` with the conversation's id starts and keeps
+ * each conversation's run, even after this was called. This is for code with no turns. Call it once
+ * per run, never once for a whole server: outside `agentxSession` and outside a turn, every later
+ * call in the process joins it.
+ */
+export function newSession(): string {
   const id = newId();
   const have = traces.getStore();
-  if (have) have.trace = id;
-  else {
+  if (have) {
+    have.trace = id;
+    delete have.by; // the app's own now, for the rest of the turn or block it is in
+  } else {
     proc.trace = id;
     proc.runSaid = true;
   }
-  // Spend is NOT reset: Python's `start_secure_session` keeps the process total, so a script
-  // that starts a run per task still reaches the budget ceiling (review). A new `agentxSession`
-  // is a new budget; a new trace inside one is not.
+  // Tokens are the session's (tokensOf, keyed by the trace), so the new run starts its own count, as
+  // Python's `new_session` does since 0.6.5. The dollar total is the run's Spend and is not reset.
   return id;
+}
+
+/** The old name of `newSession()`, which it calls. Keeps working; says so once per process. */
+export function startSecureSession(): string {
+  warnOnce("start-secure-session",
+    "[AgentX SDK] startSecureSession() is now newSession(); the old name keeps working. Most apps need neither: turn() with the conversation's id starts each conversation's session.");
+  return newSession();
 }
 
 /**
@@ -416,7 +487,54 @@ export function agentxSession<R>(fn: () => R): R {
   return traces.run({ trace: newId(), spend: newSpend() }, fn);
 }
 // A `useKey` block is its own run (useKey.ts): one customer's retries never count towards the next's.
-setRunStarter(agentxSession);
+// Inside `turn()` with an id it is that conversation under this key (Python `use_key`), so the
+// conversation is still one run from one message to the next.
+setRunStarter((fn) => {
+  const conversation = traces.getStore()?.conversation;
+  return traces.run(conversation === undefined
+    ? { trace: newId(), spend: newSpend(), by: "key" }
+    : { trace: conversationTrace(conversation), spend: newSpend(), by: "key", conversation }, fn);
+});
+
+/**
+ * The session of the conversation `id` names, a new one the first time it is seen. Under a `useKey` key
+ * the id is that key's own: ticket 7 of one customer is never ticket 7 of another.
+ */
+function conversationTrace(id: string): string {
+  const key = currentCallKey();
+  const name = `${key ? createHash("sha256").update(key).digest("hex") : ""}:${id}`;
+  const found = conversations.get(name) ?? newId();
+  conversations.delete(name);
+  conversations.set(name, found); // put back last: now the most recently used
+  for (const oldest of conversations.keys()) {
+    if (conversations.size <= MAX_CONVERSATIONS) break;
+    conversations.delete(oldest);
+  }
+  return found;
+}
+
+/**
+ * Run a turn in its session (Python `runs._enter_session`). The turn's id names the conversation, even
+ * inside a session the app started. With no id, a session the app started is kept,
+ * a turn inside another keeps that one's, and any other is on its own. The session is the turn's alone:
+ * `newSession` inside it ends with the turn. Tokens are the session's (tokensOf): a conversation keeps
+ * its count from one message to the next, and another conversation has its own. The dollar total
+ * carries on from where the turn was opened.
+ */
+setTurnSession((id, fn) => {
+  if (id !== undefined) {
+    return traces.run({ trace: conversationTrace(id), spend: currentSpend(), by: "turn", conversation: id }, fn);
+  }
+  const have = traces.getStore();
+  // Each kept run is run in a copy, so a `newSession` inside the turn ends with it (Python puts
+  // the session back when a turn ends). Spend is the same object: the turn still adds to it.
+  if (!have && proc.runSaid) return traces.run({ trace: proc.trace, spend: currentSpend() }, fn);
+  if (have && !have.by) return traces.run({ ...have }, fn);
+  if (have?.by === "turn") return traces.run({ ...have }, fn);
+  // A useKey block inside turn(id) is that conversation: a turn with no id inside it is part of it (Python keeps it too).
+  if (have?.by === "key" && have.conversation !== undefined) return traces.run({ ...have }, fn);
+  return traces.run({ trace: newId(), spend: currentSpend(), by: "turn" }, fn);
+});
 
 /** Consecutive calls refused by this process while the gateway was down, per tool (Python's offline strikes). */
 const offlineStrikes = new Map<string, number>();
@@ -438,6 +556,8 @@ export function __resetProtectForTests(): void {
   proc.trace = "";
   proc.runSaid = false;
   proc.spend = newSpend();
+  conversations.clear();
+  sessionTokens.clear();
   blockDetailsByText.clear();
   issuedReceipts.clear();
   scrubTargetsByCall.clear();
@@ -766,17 +886,28 @@ async function decide(c: CallContext): Promise<unknown> {
   const spend = currentSpend();
   // Python adds the estimate on every call before asking, at least one token each.
   const sent = flattenQuery(c.args).length + `Autonomous validation thread tracking function route: '${c.name}'`.length;
-  spend.estimatedTokens += Math.max(1, Math.floor(sent / 4));
+  const estimate = Math.max(1, Math.floor(sent / 4));
+  spend.estimatedTokens += estimate;
   const refs = c.credentialRefs ? c.credentialRefs() : undefined;
+  const traceId = (c.opts.traceId ?? "").trim() || currentTrace();
+  // This session's total, not the process's (0.2.14): a server's customers no longer add up to one ceiling.
+  const mine = tokensOf(traceId);
+  mine.estimated += estimate;
+  // Reported tokens: this session's. An older copy of the SDK on the same run (0.2.13 and before) writes the
+  // run's total only; what it reported, and no more, is added (it cannot say which session it was for). A
+  // tool given its own traceId counts only what was reported under that trace: recordSpend files under the
+  // run, never under a tool's own trace.
+  const fromOlderCopy = Math.max(0, spend.reportedTokens - (spend.reportedViaSessions ?? 0));
+  const reported = mine.reported + fromOlderCopy;
   const payload = buildPayload({
     agentId: c.opts.agentId ?? "ts-agent",
     tool: c.name,
     args: c.args,
-    traceId: (c.opts.traceId ?? "").trim() || currentTrace(),
+    traceId,
     posture: c.posture,
     action: c.opts.action,
     receiptId: c.receiptId,
-    sessionTokens: spend.reportedTokens || spend.estimatedTokens,
+    sessionTokens: reported || mine.estimated,
     sessionCostUsd: spend.reportedCostUsd,
     budgetPoolId: c.opts.budgetPoolId || (process.env.AGENTX_BUDGET_POOL_ID ?? "").trim() || undefined,
     watchSource: watchSource(c.opts.posture, c.posture),
@@ -880,7 +1011,8 @@ async function decide(c: CallContext): Promise<unknown> {
       // removed, as Python's audit release files it.
       const recorded = record(c, "WOULD_BLOCK", "Local DLP (PII scrub)");
       const said = asked.length ? pyList(asked.map((t) => stripControl(String(t)))) : "the sensitive identifier columns";
-      out(`🔍 [AgentX SDK] Would have scrubbed ${said} from '${c.name}' output:`);
+      // "any of": decided before the tool runs, so the line cannot say the result held it (Python's words).
+      out(`🔍 [AgentX SDK] Would have scrubbed any of ${said} from '${c.name}' output:`);
       out(`   ${watchScope(c)}, so the result was returned unchanged${recorded ? ` and recorded. See it:  ${AUDIT_COMMAND}` : ". It could not be recorded."}`);
       return c.run();
     }

@@ -267,11 +267,11 @@ export function __resetGatewayRulesForTests(): void {
   gatewayRulesSeen.clear();
 }
 
-async function gatewayRules(address: ReturnType<typeof resolveGatewayUrl>, key: string): Promise<TeamRule[] | null> {
+async function gatewayRules(address: ReturnType<typeof resolveGatewayUrl>, key: string, waitS = 3): Promise<TeamRule[] | null> {
   const slot = `${address.url}\n${key}`;
   const seen = gatewayRulesSeen.get(slot);
   if (seen && Date.now() - seen.at < GATEWAY_RULES_TTL_MS) return seen.listed;
-  const got = await commandRequest({ url: address.url, source: address.source, key }, "GET", "/v1/rules", undefined, 3);
+  const got = await commandRequest({ url: address.url, source: address.source, key }, "GET", "/v1/rules", undefined, waitS);
   const view = "body" in got && got.code === 200 ? (got.body as Record<string, unknown> | null) : null;
   const listed = view && Array.isArray(view.list) && view.readable !== false && view.source !== "none"
     ? (view.list as unknown[]).map(checkedRule).filter((r): r is TeamRule => r !== null)
@@ -291,10 +291,12 @@ function gatewayCountsCalls(address: ReturnType<typeof resolveGatewayUrl>, key: 
  * when neither can be read. For `holds`, so the person deciding sees what the agent reads if the
  * call is denied (Python `_hold_safe_alternatives`). Never throws.
  */
-export async function ruleSafeAlternatives(address: ReturnType<typeof resolveGatewayUrl>, key: string | null): Promise<Map<string, string>> {
+export async function ruleSafeAlternatives(address: ReturnType<typeof resolveGatewayUrl>, key: string | null,
+  waitS = 3): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   try {
-    let rules = key ? await gatewayRules(address, key) : null;
+    // `holds` passes its own longer wait: with 3 s, a gateway still waking up lost every safe alternative.
+    let rules = key ? await gatewayRules(address, key, waitS) : null;
     if (rules === null) rules = readFileRules(rulesPath());
     for (const r of rules) {
       if (typeof r.safe_alternative === "string" && r.safe_alternative.trim()) out.set(r.id, r.safe_alternative.trim());

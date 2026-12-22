@@ -8,6 +8,14 @@ Wrap a tool in one line. Every call it makes is recorded on your machine, and on
 the report. Wrap with `agentxProtect` and add an AgentX key, and the calls your rules forbid are
 stopped before they run.
 
+### New in 0.2.14
+
+- **Each conversation is checked on its own.** Inside `turn()` with the conversation's id, a limit counted by session no longer adds two customers' calls together, and the gateway's loop and repeat checks see one conversation at a time. Pass the conversation's id, the same one for every message in it; with a new id for each message, each message stands alone.
+- **The gateway's budget ceiling counts each conversation's tokens.** On a server, every customer's calls added to one count, and after about 900 email-sized calls in all, every call was held for a person. Call `recordSpend()` inside the turn whose model call it was.
+- **`newSession()` is the new name of `startSecureSession()`**, which still works. Most apps need neither.
+- **`startSecureSession()` inside a turn no longer changes the session of the code around the turn.** The calls after the turn are back in the session they were in before it, as in Python.
+- **The `holds` command waits up to 30 seconds for each answer from a slow gateway.** It says the gateway did not take your answer only when the request never left this machine.
+
 ### New in 0.2.13
 
 - **`run`: no code change.** `npx @agentx-core/security-sdk run node agent.js` starts your agent with
@@ -148,8 +156,18 @@ import { turn } from "@agentx-core/security-sdk";
 await turn(message.text, async (t) => {
   const answer = await runAgent(message.text);   // its wrapped tools' calls carry this turn
   t.reply(answer);
-}, { by: "support inbox", model: "claude-sonnet-5-5" });
+}, { id: conversationId, by: "support inbox", model: "claude-sonnet-5-5" });
 ```
+
+Pass the conversation's id, the same one for every message in it. With a key, your gateway checks a
+conversation's calls together: its loop and repeat checks, and a limit counted by session, see the
+whole conversation, and another customer's calls are never mixed in. With no id, each turn is checked on
+its own, which is right for a batch, unless it runs inside a session your code started. The id stays on this machine. A conversation is remembered by the
+process that handles it, up to 1,000 at once: after a restart, or on another worker, it starts fresh.
+(The Python SDK also remembers what a conversation's tools returned, and stops it leaving later; this
+package does not.) To see it took, open
+`.agentx-calls.jsonl.runs.jsonl` beside the ledger: each turn's line holds its id (`"task"`) and the
+session it was checked in (`"trace"`), and the messages of one conversation share one `"trace"`.
 
 Every call made inside the function, in its async context, carries the turn on its row. The turn
 ends when the function returns or throws, whether or not it replied; `turn()` returns what the
@@ -459,18 +477,28 @@ so this package can write the whole map. Run it again to add more: it never repl
 there. `env remove prod --key-mode live` takes one out, and `env remove prod` the whole
 environment.
 
-**On a server, wrap each request or conversation in `agentxSession`.** The gateway's loop and
-repeat checks look at one run at a time, and TypeScript cannot tell on its own where one user's
-run ends and the next begins. Inside `agentxSession(async () => { ... })` the calls are one run,
-with their own spend; outside one, the whole process is one run, which is right for a script, and
-the first such call says so once on stderr. A tool given its own `traceId` uses that instead.
+**On a server, give each request a `turn()` with its conversation's id.** The gateway's loop and
+repeat checks look at one run at a time (a run is the calls checked together), and TypeScript cannot
+tell on its own where one user's run ends and the next begins. Outside a turn, the whole process is
+one run, which is right for a script, and the first such call says so once on stderr.
+`agentxSession` is for code with no turns, and gives its block a spend of its own; `newSession()` starts
+a new run where the code is (called `startSecureSession()` before 0.2.14; the old name still works). Most
+apps need neither. A tool given its own `traceId` uses that instead. One exception: if your server passes a
+cost to `recordSpend(tokens, costUsd)`, wrap each request in `agentxSession` too, because the dollar
+ceiling (`AGENTX_SESSION_COST_CEILING_USD`, $25 unless set) otherwise counts every customer's cost together.
 
 ```ts
-app.post("/chat", (req, res, next) => agentxSession(async () => {
+// tools: your tools, each wrapped with agentxProtect, as above.
+app.post("/chat", (req, res, next) => turn(req.body.prompt, async (t) => {
   const result = await generateText({ model, tools, prompt: req.body.prompt });
+  t.reply(result.text);
   res.json(result.text);
-}).catch(next));
+}, { id: conversationIdFor(req) }).catch(next));
 ```
+
+Take the id from your own server, such as the conversation your session or database holds for this
+user, never from a field the customer can set: someone who sends another customer's id joins that
+conversation. If the id is ever empty, each message is checked on its own.
 
 With a key, `agentxProtect` blocks by default. `AGENTX_POSTURE=audit` (or `posture: "audit"`
 on one tool) watches instead: the gateway still says what it would have stopped or changed, the tool runs,

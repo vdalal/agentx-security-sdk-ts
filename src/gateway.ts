@@ -616,7 +616,16 @@ export async function expireHold(cfg: GatewayConfig, receiptId: string): Promise
 }
 
 /** What a command a PERSON runs (`holds`, `evidence`) got back: the status and the parsed body. */
-export type CommandAnswer = { code: number; text: string; body: unknown } | { failed: string };
+/** `neverSent`: the request certainly never reached the gateway (no connection was made), so nothing it sent can have landed. */
+export type CommandAnswer = { code: number; text: string; body: unknown } | { failed: string; neverSent?: boolean };
+
+/** Errors that mean no connection was made (Python `cli._never_sent`). Anything else may come after the gateway read the request. */
+const NEVER_SENT = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT", "ERR_INVALID_URL"]);
+function neverSent(err: unknown): boolean {
+  const e = err as { code?: unknown; cause?: { code?: unknown } } | null;
+  const code = e?.cause?.code ?? e?.code;
+  return typeof code === "string" && NEVER_SENT.has(code);
+}
 
 /**
  * One request from a command a person typed, to the address they configured. The reach the
@@ -641,8 +650,9 @@ export async function commandRequest(cfg: GatewayConfig, method: "GET" | "POST",
       parsed = null;
     }
     return { code: res.status, text, body: parsed };
-  } catch {
-    return { failed: controller.signal.aborted ? `no answer within ${timeoutS}s` : "the gateway could not be reached" };
+  } catch (err) {
+    if (controller.signal.aborted) return { failed: `no answer within ${timeoutS}s` };
+    return { failed: "the gateway could not be reached", neverSent: neverSent(err) };
   } finally {
     clearTimeout(timer);
   }

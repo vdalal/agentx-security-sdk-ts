@@ -77,7 +77,7 @@ export function notYouKeyLine(keyCommand: string): string {
 /** The site's reply did not say who approved: no key is made (it fails closed). */
 export const NO_APPROVER = "The site did not say who approved this link, so no key was made.";
 
-/** A save that failed, after the key was made: the save question is asked again, so it is not lost (an email can get one key a day). */
+/** A save that failed, after the key was made: the save question is asked again, so it is not lost (an email can get only three keys a day). */
 export function couldNotSaveLine(why: string): string {
   return `Could not save the key to ~/.agentx/credentials (${why}). You still have it here: fix that, then answer yes to try again.`;
 }
@@ -303,7 +303,7 @@ async function keyStepInner(opts: KeyStepOptions & { fromRun: boolean }, io: Key
     if (status === "pending" || polled.status === 429) continue;
     if (status === "approved") {
       // Who approved, before any key exists: anyone who saw the code could have. A no (or no answer)
-      // drops the pairing with nothing minted, so the owner's key for the day is untouched.
+      // drops the pairing with nothing minted, so none of the owner's keys for the day is spent.
       const by = typeof polled.data.approved_by === "string" ? polled.data.approved_by.trim() : "";
       const mine = !!by && /^(y|yes)$/i.test(((await io.ask(approvedByQuestion(by))) ?? "").trim());
       if (!mine) {

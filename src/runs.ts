@@ -80,6 +80,14 @@ export function setTraceProvider(fn: () => string | undefined): void {
   traceOf = fn;
 }
 
+// Which session a turn runs in (protect.ts owns sessions and registers this at load). Absent when only
+// this module is loaded: the turn then runs where it is.
+let inTurnSession: <R>(conversation: string | undefined, fn: () => R) => R = (_conversation, fn) => fn();
+/** protect.ts's hook: run `fn` in the session of the conversation the turn names. */
+export function setTurnSession(fn: <R>(conversation: string | undefined, fn: () => R) => R): void {
+  inTurnSession = fn;
+}
+
 function trace(): string | null {
   try {
     return traceOf() || null;
@@ -178,7 +186,11 @@ export function __resetGapsForTests(): void {
 }
 
 export interface TaskOptions {
-  /** Your own id for the turn (a ticket number); a new one is made when absent. Kept in the run file only. */
+  /**
+   * The conversation's id. Turns with the same id are one run, so the gateway's loop and repeat checks
+   * and a limit counted by session see the whole conversation. Do not pass a new id per message. With no
+   * id, each turn is checked on its own. Kept in the run file only.
+   */
   id?: string;
   /** Who asked: the person or system that gave the agent the request. Kept in the run file only. */
   by?: string;
@@ -252,12 +264,17 @@ export class Turn {
  *     await turn("Book Ana a cleaning on Friday", async (t) => {
  *       ...
  *       t.reply("Booked Ana for Friday at 10:00.");
- *     }, { by: "support inbox" });
+ *     }, { id: conversationId, by: "support inbox" });
  *
  * The request, `by` and the reply go only to the local run file beside the ledger; nothing is
  * sent anywhere.
  */
 export async function turn<T>(text: string, fn: (turn: Turn) => T | Promise<T>, opts: TurnOptions = {}): Promise<T> {
+  endGap(); // calls made before the turn, in the session they had
+  return inTurnSession(opts.id != null && String(opts.id) !== "" ? String(opts.id) : undefined, () => runTurn(text, fn, opts));
+}
+
+async function runTurn<T>(text: string, fn: (turn: Turn) => T | Promise<T>, opts: TurnOptions): Promise<T> {
   const state = begin(text, opts);
   const t = new Turn(state);
   return current.run(state, async () => {
