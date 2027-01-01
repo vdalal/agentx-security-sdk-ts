@@ -19,7 +19,7 @@ import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { postureWord, projectDotenvValue, resolvePosture } from "./gateway";
+import { DEFAULT_GATEWAY_URL, postureWord, projectDotenvValue, resolveGatewayUrl, resolvePosture, type GatewayAddress } from "./gateway";
 
 // www, never the bare domain: that answers 307 to www, which Python does not follow on a POST.
 export const SITE_URL = "https://www.agentx-core.com";
@@ -37,9 +37,95 @@ export const USING_SAVED_KEY = "agentx run: using your AgentX key from ~/.agentx
  *  already keeps at enforce (its first call without AGENTX_POSTURE=audit sets that). */
 export const USING_SAVED_KEY_WATCHING = "agentx run: using your AgentX key from ~/.agentx/credentials. AGENTX_POSTURE says to watch, so calls that break a rule are recorded, not stopped, unless this key is already set to enforce (change that at agentx-core.com/app).";
 
-/** The line `run` says when it hands its command the saved key, true to the posture the command will run in. */
-export function usingSavedKeyLine(env: NodeJS.ProcessEnv): string {
-  return resolvePosture(undefined, true, env) === "audit" ? USING_SAVED_KEY_WATCHING : USING_SAVED_KEY;
+/** ", ending 1a2b": enough to tell two keys apart, as /app does, or "" for one too short to show any of. */
+export function keyEnding(key: string): string {
+  const k = key.trim();
+  return k.length >= 16 ? `, ending ${k.slice(-4)}` : "";
+}
+
+/**
+ * The line `run` says when it hands its command the saved key, true to the posture the command will run in, and which key.
+ * `insteadOfEnv`: the address it goes to when the project's .env names another. Unsaid, a person whose own gateway is in
+ * the .env read that calls are stopped while they went to an address where nothing answered.
+ */
+export function usingSavedKeyLine(env: NodeJS.ProcessEnv, key = "", insteadOfEnv = ""): string {
+  const line = resolvePosture(undefined, true, env) === "audit" ? USING_SAVED_KEY_WATCHING : USING_SAVED_KEY;
+  // What this run does, not where the key ends up: an app that loads its .env with override on takes that address.
+  const goes = insteadOfEnv ? ` This run gives your app ${insteadOfEnv}, not the gateway in your project's .env. To use another gateway, set AGENTX_GATEWAY_URL in this shell.` : "";
+  return line.replace("credentials.", () => `credentials${keyEnding(key)}.${goes}`);
+}
+const goesTo = (address: string) => ` It goes to ${address}, not to the gateway in your project's .env.`;
+
+/**
+ * The address the saved key goes to when the project's .env names another gateway, else "". The shell's own address is the
+ * person's choice, so nothing is said of it. This machine has two names, and Python and Node each default to another.
+ */
+export function insteadOfEnvAddress(savedAddress: string | undefined, env: NodeJS.ProcessEnv, cwd?: string): string {
+  const bare = (url: string | undefined) => (url ?? "").trim().replace(/\/+$/, "");
+  const oneName = (url: string) => url.toLowerCase().replace("://localhost", "://127.0.0.1");
+  const theirs = bare(projectDotenvValue("AGENTX_GATEWAY_URL", cwd));
+  const used = bare(savedAddress) || DEFAULT_GATEWAY_URL;
+  return !(env.AGENTX_GATEWAY_URL ?? "").trim() && theirs && oneName(theirs) !== oneName(used) ? used : "";
+}
+
+/**
+ * Said when a key is already set, which `run` uses and does not ask about: unsaid, a person with two keys could not tell
+ * which one a held call was on, or where to sign in.
+ */
+export const SAVED_KEY_NOT_USED = " The key saved in ~/.agentx/credentials is not used.";
+/** Whether the saved key is another one than `key`: the same key copied into the shell or .env is in use. */
+function anotherKeySaved(key: string, home?: string): boolean {
+  const saved = readCredentials(home);
+  return !!saved && saved.key !== key.trim();
+}
+export function keyInShellLine(key: string, home?: string): string {
+  return `agentx run: using the AgentX key set in this shell${keyEnding(key)}.${anotherKeySaved(key, home) ? SAVED_KEY_NOT_USED : ""}`;
+}
+/** "If": only the app's own loader puts it in force (`run` hands a .env's key to nobody). */
+export function keyInDotenvLine(key: string, home?: string): string {
+  return `agentx run: your project's .env sets an AgentX key${keyEnding(key)}. Your app uses it if it loads that file.${anotherKeySaved(key, home) ? SAVED_KEY_NOT_USED : ""}`;
+}
+
+/**
+ * Said by a command that sends the saved key, as `run` says it. `insteadOfEnv`: the address it goes to when the project's
+ * .env names another; unsaid, the command asked a gateway the person had not chosen here.
+ */
+export function usingSavedKeyCommandLine(key: string, insteadOfEnv = ""): string {
+  return `Using your AgentX key from ~/.agentx/credentials${keyEnding(key)}.`
+    + (insteadOfEnv ? goesTo(insteadOfEnv) : "");
+}
+
+/**
+ * Said by `holds` and `evidence` when the only key is in the project's .env, which they do not read: "get a free key" sent a
+ * person who had one to make a second, and the command said the same again.
+ */
+export const KEY_ONLY_IN_DOTENV = [
+  "\n⚠️  Your project's .env sets an AgentX key, but this command reads the key from",
+  "   your shell. Set AGENTX_API_KEY in this terminal to the key in that file, and",
+  "   AGENTX_GATEWAY_URL to the address that came with it, then run it again.",
+];
+
+/**
+ * The key `run` saved, for a command (`holds`, `evidence`) when no other key is set, or undefined. A command that said "No
+ * AGENTX_API_KEY" right after `run` had used one sent the person looking for a key they already had.
+ *
+ * 🔴 COMMANDS ONLY. An agent's own process never reads the saved key: a key turns blocking on, so a file in the home folder
+ * would change what an agent started without `run` does.
+ *
+ * 🔴 THE KEY TRAVELS WITH ITS OWN ADDRESS: the one saved beside it, or the shell's AGENTX_GATEWAY_URL, never one from the
+ * project's `.env`, where anyone can put an address and the next command run there would hand them the key. A key in the
+ * `.env`, or an admin key anywhere, means another gateway or another key, so there is nothing to add.
+ */
+export function savedKeyForCommand(e: NodeJS.ProcessEnv, cwd?: string, home?: string): { key: string; address: GatewayAddress; insteadOfEnv: string } | undefined {
+  const named = (name: string) => !!(e[name] ?? "").trim() || !!(projectDotenvValue(name, cwd) ?? "").trim();
+  if (named("AGENTX_API_KEY") || named("AGENTX_ADMIN_KEY")) return undefined;
+  const saved = readCredentials(home);
+  if (!saved) return undefined;
+  const own = (e.AGENTX_GATEWAY_URL ?? "").trim();
+  return {
+    key: saved.key, address: resolveGatewayUrl(own || saved.gatewayUrl || DEFAULT_GATEWAY_URL, e),
+    insteadOfEnv: insteadOfEnvAddress(saved.gatewayUrl, e, cwd),
+  };
 }
 /** When AGENTX_API_KEY is set but blank and the project's .env has a key: `run` drops the blank one (childEnv), which may
  *  have been set on purpose to run with no key, so it is never done unsaid. */
@@ -61,18 +147,24 @@ export function unreachableLine(why: string): string {
 /**
  * Asked before any key is made. Anyone who saw the pairing code can approve it with their own address,
  * and the key would then file this person's calls under theirs: the masked address (the site's
- * `approved_by`, v***@gmail.com) is how the person at the terminal tells. Default no.
+ * `approved_by`, v***@gmail.com) is how the person at the terminal tells. It asks about the address, not
+ * "Is that you?", which read as proving who you are. Default no.
  */
 export function approvedByQuestion(masked: string): string {
-  return `This link was approved in the browser as ${masked}. Is that you? [y/N] `;
+  return `This link was approved with the email address ${masked}. Is that your address? [y/N] `;
 }
-/** After a no to that question, from run: the pairing is dropped and no key is made. */
+/**
+ * Asked once more after Enter alone, which is no answer: a no throws the approval away, and the person has to
+ * do the browser part again. A second Enter is a no.
+ */
+export const APPROVED_BY_AGAIN = "Please type y or n. Is that your address? [y/N] ";
+/** After anything but a yes to that question, from run: the pairing is dropped and no key is made. */
 export function notYouRunLine(keyCommand: string): string {
-  return `No key was made, so this run goes on without one: someone who saw the code may have approved the link. For a new link, run ${keyCommand}, and keep the code it shows to yourself.`;
+  return `You didn't answer yes, so no key was made and this run goes on without one. If it wasn't you who approved the link, someone else saw the code. For a new link, run ${keyCommand}, and keep the code it shows to yourself.`;
 }
 /** The same from the key command. */
 export function notYouKeyLine(keyCommand: string): string {
-  return `No key was made: someone who saw the code may have approved the link. For a new link, run ${keyCommand} again, and keep the code it shows to yourself.`;
+  return `You didn't answer yes, so no key was made. If it wasn't you who approved the link, someone else saw the code. For a new link, run ${keyCommand} again, and keep the code it shows to yourself.`;
 }
 /** The site's reply did not say who approved: no key is made (it fails closed). */
 export const NO_APPROVER = "The site did not say who approved this link, so no key was made.";
@@ -305,8 +397,9 @@ async function keyStepInner(opts: KeyStepOptions & { fromRun: boolean }, io: Key
       // Who approved, before any key exists: anyone who saw the code could have. A no (or no answer)
       // drops the pairing with nothing minted, so none of the owner's keys for the day is spent.
       const by = typeof polled.data.approved_by === "string" ? polled.data.approved_by.trim() : "";
-      const mine = !!by && /^(y|yes)$/i.test(((await io.ask(approvedByQuestion(by))) ?? "").trim());
-      if (!mine) {
+      let answer = by ? await io.ask(approvedByQuestion(by)) : undefined;
+      if (answer !== undefined && !answer.trim()) answer = await io.ask(APPROVED_BY_AGAIN);
+      if (!/^(y|yes)$/i.test((answer ?? "").trim())) {
         try {
           await post("/api/cli-pair/poll", { code: started.data.code, secret, decline: true });
         } catch {
@@ -337,7 +430,7 @@ async function keyStepInner(opts: KeyStepOptions & { fromRun: boolean }, io: Key
     if (status === "ready" && typeof polled.data.key === "string") {
       const got = { key: polled.data.key, gatewayUrl: String(polled.data.gateway_url ?? "") };
       line("ready");
-      while (yes(await io.ask(say.save_question || "Save it for agentx run on this computer? [Y/n] "))) {
+      while (yes(await io.ask(say.save_question || "Save it on this computer for AgentX? [Y/n] "))) {
         try {
           saveCredentials(got, home);
         } catch (e) {

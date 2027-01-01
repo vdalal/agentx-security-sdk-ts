@@ -10,9 +10,10 @@
  */
 import type { Io } from "./cli";
 import {
-  commandRequest, resolveAdminKey, resolveApiKey, resolveGatewayUrl, sanitizeDetail, stripControl,
+  commandRequest, projectDotenvHasKey, resolveAdminKey, resolveApiKey, resolveGatewayUrl, sanitizeDetail, stripControl,
   unusableGatewayUrl, type CommandAnswer, type GatewayConfig,
 } from "./gateway";
+import { KEY_COMMAND, KEY_ONLY_IN_DOTENV, keyEnding, savedKeyForCommand, usingSavedKeyCommandLine } from "./keyStep";
 import { wrapWords } from "./protect";
 import { HOLDS_COMMAND, plural, zonePhrase } from "./report";
 import { ruleSafeAlternatives } from "./rulesForAgent";
@@ -109,9 +110,11 @@ export async function holds(args: string[], io: Io): Promise<number> {
     io.out(RULE);
     return 2;
   }
-  const address = resolveGatewayUrl(undefined, e);
+  const saved = savedKeyForCommand(e);
+  if (saved) io.err(usingSavedKeyCommandLine(saved.key, saved.insteadOfEnv));
+  const address = saved?.address ?? resolveGatewayUrl(undefined, e);
   const [adminKey, adminRefusal] = resolveAdminKey(address.source, e);
-  const apiKey = resolveApiKey(e);
+  const apiKey = saved?.key ?? resolveApiKey(e);
   // Listing uses the agent's key when there is one: the admin key travels only with an answer.
   const key = apiKey ?? adminKey;
   if (!key && adminRefusal) {
@@ -119,9 +122,15 @@ export async function holds(args: string[], io: Io): Promise<number> {
     io.out(RULE);
     return 1;
   }
+  if (!key && projectDotenvHasKey()) {
+    KEY_ONLY_IN_DOTENV.forEach((line) => io.out(line));
+    io.out(RULE);
+    return 1;
+  }
   if (!key) {
-    io.out("\n⚠️  No AGENTX_API_KEY, so there is no gateway to ask. Calls are held only at a");
-    io.out("   gateway; without a key, agentxProtect only records each call.");
+    io.out("\n⚠️  No AGENTX_API_KEY, so there is no gateway to ask. Without a key, no call is");
+    io.out("   held for a person. Get a free key, in about a minute:");
+    io.out(`   ▶ ${KEY_COMMAND}`);
     io.out(RULE);
     return 1;
   }
@@ -224,7 +233,10 @@ export async function holds(args: string[], io: Io): Promise<number> {
   }
   const rows = all.filter((r) => r.status === "ESCALATED");
   if (!rows.length) {
-    io.out("\n✅ No calls are waiting for your answer.");
+    // Which key was asked: another terminal's agent can be on a different one, and its held call is not in this
+    // list. With only the admin key, no call is "on" the key asked with, so none is named.
+    const which = keyEnding(apiKey ?? "");
+    io.out(`\n✅ No calls are waiting ${apiKey ? `on this key${which ? ` (${which.slice(2)})` : ""}` : "for your answer"}.`);
     io.out(RULE);
     return 0;
   }

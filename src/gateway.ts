@@ -99,8 +99,9 @@ function dotenvValue(name: string, cwd: string = process.cwd()): string | undefi
     const m = re.exec(line);
     if (!m) continue;
     let v = m[1].trim();
-    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
-    else v = v.replace(/\s+#.*$/, "");
+    const quoted = /^(["'])(.*?)\1\s*(?:#.*)?$/.exec(v);
+    if (quoted) v = quoted[2];
+    else v = v.replace(/(^|\s+)#.*$/, "");       // `NAME=   # note` is blank, as dotenv reads it
     found = v.trim();
   }
   return found || undefined;

@@ -9,10 +9,11 @@
  */
 import type { Io } from "./cli";
 import {
-  commandRequest, keyFingerprint, resolveAdminKey, resolveApiKey, resolveGatewayUrl, sanitizeDetail,
+  commandRequest, keyFingerprint, projectDotenvHasKey, resolveAdminKey, resolveApiKey, resolveGatewayUrl, sanitizeDetail,
   unusableGatewayUrl, type GatewayConfig,
 } from "./gateway";
 import * as fs from "fs";
+import { KEY_ONLY_IN_DOTENV, savedKeyForCommand, usingSavedKeyCommandLine } from "./keyStep";
 import { localDay, plural } from "./report";
 import { readLedger, ledgerPath } from "./ledger";
 import { evidenceTurns } from "./turns";
@@ -81,11 +82,17 @@ export async function evidence(args: string[], io: Io): Promise<number> {
   // Prose goes to stderr with --json, so the document on stdout is all a program reads.
   const say = args.includes("--json") ? io.err : io.out;
 
-  const address = resolveGatewayUrl(undefined, e);
+  const saved = savedKeyForCommand(e);
+  if (saved) io.err(usingSavedKeyCommandLine(saved.key, saved.insteadOfEnv));
+  const address = saved?.address ?? resolveGatewayUrl(undefined, e);
   const [adminKey, adminRefusal] = resolveAdminKey(address.source, e);
-  const key = resolveApiKey(e) ?? adminKey;
+  const key = saved?.key ?? resolveApiKey(e) ?? adminKey;
   if (!key && adminRefusal) {
     say(`\n❌ Nothing was sent. ${adminRefusal}`);
+    return 1;
+  }
+  if (!key && projectDotenvHasKey()) {
+    KEY_ONLY_IN_DOTENV.forEach((line) => say(line));
     return 1;
   }
   if (!key) {

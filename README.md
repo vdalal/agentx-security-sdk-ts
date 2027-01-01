@@ -8,6 +8,13 @@ Wrap a tool in one line. Every call it makes is recorded on your machine, and on
 the report. Wrap with `agentxProtect` and add an AgentX key, and the calls your rules forbid are
 stopped before they run.
 
+### New in 0.2.15
+
+- **`holds` and `evidence` find the key `run` saved**, and say which key it is by its last four characters. They used to say there was no key right after `run` had used one.
+- **`run` says which key is in use** when your shell or your project's `.env` already sets one.
+- **An Enter pressed too early no longer answers a question.** When you get a key, the terminal shows the email address that approved the link and asks if it is yours. Only what you type after the question counts.
+- **The report at the end of a run says when a held call was approved.**
+
 ### New in 0.2.14
 
 - **Each conversation is checked on its own.** Inside `turn()` with the conversation's id, a limit counted by session no longer adds two customers' calls together, and the gateway's loop and repeat checks see one conversation at a time. Pass the conversation's id, the same one for every message in it; with a new id for each message, each message stands alone.
@@ -25,7 +32,9 @@ stopped before they run.
 - **A free key in about a minute.** With no key, `run` asks once whether to get one: it prints a link,
   you sign up in the browser, and the key comes back to the terminal, never shown, saved in
   `~/.agentx/credentials` (only you can read it) if you say yes. `npx @agentx-core/security-sdk key`
-  does it on purpose.
+  does it on purpose. `run`, `holds` and `evidence` use the saved key when neither your shell nor your
+  project's `.env` sets one, and say so. An app you start without `run` does not: set `AGENTX_API_KEY` and
+  `AGENTX_GATEWAY_URL` for it (both are in that file).
 - **CI**: `run --fail-on-catch` exits 1 when the run caught a call (`--fail-on-catch=stopped`: only
   calls stopped, or that would have been), and prints one line saying what broke a rule. A run that
   recorded no call fails too, since nothing was checked; add `--allow-no-calls` for an agent that
@@ -611,10 +620,13 @@ Our two TypeScript packages make different promises:
   tools. With a key it also says whether a gateway answered, whether it was blocking or
   watching, and how many calls it stopped, held or caught while watching. Never tool names,
   arguments, paths, hostnames or keys.
-- **With a key, `agentxProtect` sends each wrapped call to your AgentX gateway**, at the address
-  you set: the tool's name and its arguments, which is what the gateway needs to decide.
-- **`holds` and `evidence` ask that same gateway**, only when you run them: the list of held
-  calls and your answer to one, and the evidence file your gateway builds for a reviewer.
+- **With a key, `agentxProtect` and `run` send each call they check to your AgentX gateway**, at the
+  address you set, or the one saved with the key: the tool's name and its arguments, which is what the gateway
+  needs to decide.
+- **`holds`, `evidence` and `rulesForAgent()` ask that same gateway**, only when you use them: the list of held
+  calls and your answer to one, the evidence file your gateway builds for a reviewer, and your team's rules.
+- **`run` and `key` contact agentx-core.com to get you a free key**: `run` only after you say yes, `key` when you
+  start it.
   Nothing else in this package reaches the network, and `agentxWatch` never
   sends a call anywhere. `test/pulse.test.ts` pins the
   field list exactly, and a test on the Python side pins it to the Python SDK's list, so the
@@ -628,8 +640,8 @@ AGENTX_TELEMETRY=off
 
 Test runners and CI are excluded automatically (`VITEST`, `JEST_WORKER_ID`, `CI`,
 `GITHUB_ACTIONS` and the usual others), so your own test suite never counts as usage.
-`test/network-boundary.test.ts` fails if anything other than the pulse and the gateway client
-reaches the network.
+`test/network-boundary.test.ts` fails if anything other than the pulse, the gateway client
+and the key step reaches the network.
 
 ## Shapes it wraps
 
@@ -637,8 +649,8 @@ Anything with an `execute` function: a Vercel AI SDK `tool()`, or your own objec
 `agentxWatch(tool, { name })` wraps one; `agentxWatchAll({ ... })` wraps a map and takes the
 names from its keys. A Vercel `tool()` carries no name of its own (the name is the key in your
 `tools` object), so prefer `agentxWatchAll` there. A tool with no `execute` (a client-side
-tool) is returned unchanged. LangChain.js tools run through `invoke` and are not covered in
-this version.
+tool) is returned unchanged. LangChain.js tools run through `invoke` and cannot be wrapped: start
+the agent with `run`, which covers them.
 
 Options: `name`, `agentId` (shown when more than one agent is on the report), and `action`,
 the closed vocabulary the rest of AgentX uses (`execute_database_query`, `fetch_url`,

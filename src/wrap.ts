@@ -106,6 +106,8 @@ const session = {
   posture: null as "audit" | "enforce" | null,
   /** Calls held for a person (Python `human_escalations`). */
   holds: 0,
+  /** Of those, the ones approved, so they ran; ALLOWED counts them too (Python `held_approved`). */
+  holdsApproved: 0,
   /** Calls the gateway's rules stopped (Python `intercepts`): not its loop breaker, not a refusal. */
   policyBlocks: 0,
   /** Calls recorded while watching, and their tools: the pulse's audit rung. */
@@ -128,6 +130,7 @@ export function __resetSessionForTests(): void {
   session.reasoningEnabled = null;
   session.posture = null;
   session.holds = 0;
+  session.holdsApproved = 0;
   session.policyBlocks = 0;
   session.auditCalls = 0;
   session.auditTools.clear();
@@ -208,6 +211,11 @@ export function noteHold(): void {
   session.holds += 1;
 }
 
+/** A held call was approved, so it runs. */
+export function noteHoldApproved(): void {
+  session.holdsApproved += 1;
+}
+
 /** The gateway's rules stopped a call. */
 export function noteBlock(): void {
   session.policyBlocks += 1;
@@ -239,7 +247,10 @@ function printReport(): void {
   if (sent) {
     // "caught and stopped": the website's word with what happened to the call, as the Python
     // session summary's "Caught, stopped" line.
-    const parts = [`${n("ALLOWED")} allowed`, `${n("CHALLENGED")} caught and stopped`];
+    // A held call that was approved is one of the allowed ones, and says so. Not "by a person": a key can be let
+    // answer its own holds.
+    const approved = session.holdsApproved ? ` (${session.holdsApproved} held first, then approved)` : "";
+    const parts = [`${n("ALLOWED")} allowed${approved}`, `${n("CHALLENGED")} caught and stopped`];
     // "caught while watching", as the Python summary's "Caught, watching"; not "would have been
     // stopped": a watched scrub is counted here too, and it would have changed the result, not
     // stopped the call.

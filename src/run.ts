@@ -19,8 +19,8 @@ import * as readline from "node:readline";
 import { randomUUID } from "node:crypto";
 import { CI_USAGE, ciCaught, ciLedgerPath, ciNoCalls, ciOn, ciSummary, countRun, EVIDENCE_WITH_PYTHON, NO_CALLS_FAILS, NO_KEY_CHECKS_NOTHING, NOTHING_CHECKED, parseCi } from "./runCi";
 import { kindsPhrase } from "./runWords";
-import { projectDotenvHasKey } from "./gateway";
-import { blankKeyLine, keyStep, offersKeyStep, readCredentials, usingSavedKeyLine, type GotKey, type KeyStepIo } from "./keyStep";
+import { DEFAULT_GATEWAY_URL, projectDotenvHasKey, projectDotenvValue } from "./gateway";
+import { blankKeyLine, insteadOfEnvAddress, keyInDotenvLine, keyInShellLine, keyStep, offersKeyStep, readCredentials, usingSavedKeyLine, type GotKey, type KeyStepIo } from "./keyStep";
 
 export interface RunIo {
   err: (line: string) => void;
@@ -43,8 +43,9 @@ from the project's .env (your app has to load it), else from ~/.agentx/credentia
 export const KEY_USAGE = `npx @agentx-core/security-sdk key
 
 Gets a free AgentX key in about a minute: it prints a link, you sign up in the browser, and the key
-comes back to this terminal. It is never shown; saved in ~/.agentx/credentials (only you can read
-it), agentx run uses it when neither your shell nor your project's .env sets AGENTX_API_KEY.`;
+comes back to this terminal. It is never shown. If you say yes, it is saved in ~/.agentx/credentials
+(only you can read it). run, holds and evidence use the saved key when neither your shell nor your
+project's .env sets one.`;
 
 /** Said by the key command when the shell, else the project's .env, already sets a key (Python's key_step.py, word for word). */
 export const SHELL_KEY_WINS = "Your shell already sets AGENTX_API_KEY, so agentx run uses that key here, not one from this command.";
@@ -148,11 +149,45 @@ export interface RunKeyDeps {
   cwd?: string;
 }
 
-/** A question on the terminal; undefined when there is no answer (Ctrl+C, stdin closed). */
-export function terminalAsk(question: string): Promise<string | undefined> {
+// How long the terminal is read for what was typed before a question. It is already waiting there, so this is only
+// the time to hand it over.
+const TYPED_AHEAD_MS = 80;
+
+/**
+ * Throw away what was typed at the terminal before a question is asked. The terminal keeps it, and it was then taken
+ * as the answer: an Enter left over from pasting the command said no to "Is that you?" minutes later, before the
+ * person could answer. Node cannot empty the terminal's buffer, so it reads it, a key at
+ * a time, and drops it. `stop`: Ctrl+C was among it. Never touches a pipe.
+ *
+ * 🔴 IT LEAVES THE TERMINAL BEING READ, key by key, for the question to take over at once; `done` then lets go. Both
+ * ways of stopping in between failed on a real Windows console: stopped after leaving key-by-key mode, Node types an
+ * Enter of its own, which answered the next question; stopped before, it never starts to read again.
+ */
+export async function dropTypedAhead(stdin: NodeJS.ReadStream, ms = TYPED_AHEAD_MS): Promise<{ stop: boolean; done: () => void }> {
+  if (!stdin.isTTY || typeof stdin.setRawMode !== "function") return { stop: false, done: () => undefined };
+  let stop = false;
+  const drop = (keys: Buffer | string) => {
+    if (keys.toString().includes("\u0003")) stop = true; // read a key at a time, Ctrl+C arrives as one
+  };
+  stdin.setRawMode(true);
+  stdin.on("data", drop);
+  stdin.resume();
+  await new Promise((r) => setTimeout(r, ms));
+  return { stop, done: () => stdin.removeListener("data", drop) };
+}
+
+/** A question on the terminal; undefined when there is no answer (Ctrl+C, stdin closed). Only what is typed after it counts. */
+export async function terminalAsk(question: string): Promise<string | undefined> {
+  const early = await dropTypedAhead(process.stdin);
   return new Promise((resolve) => {
     const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
+    early.done();
     let answered = false;
+    if (early.stop) {
+      rl.close(); // lets go of the terminal the way every question does
+      resolve(undefined);
+      return;
+    }
     rl.question(question, (answer) => {
       answered = true;
       rl.close();
@@ -186,19 +221,26 @@ export function terminalKeyIo(io: RunIo): { keyIo: KeyStepIo; done: () => void }
  * team's key are never overridden.
  */
 export async function keyForRun(env: NodeJS.ProcessEnv, io: RunIo, deps: RunKeyDeps): Promise<Partial<NodeJS.ProcessEnv>> {
-  if ((env.AGENTX_API_KEY ?? "").trim()) return {};
+  const setAlready = (env.AGENTX_API_KEY ?? "").trim();
+  if (setAlready) {
+    io.err(keyInShellLine(setAlready, deps.home));
+    return {};
+  }
   // A key in the project's .env is the app's own: no question, and no saved key injected over it.
   if (projectDotenvHasKey(deps.cwd)) {
-    if (env.AGENTX_API_KEY !== undefined) io.err(blankKeyLine(env, deps.cwd, deps.home)); // set, and blank: a real one returned above
+    // Set, and blank: a real one returned above.
+    io.err(env.AGENTX_API_KEY !== undefined ? blankKeyLine(env, deps.cwd, deps.home) : keyInDotenvLine(projectDotenvValue("AGENTX_API_KEY", deps.cwd)!, deps.home));
     return {};
   }
   const saved = readCredentials(deps.home);
   const add = (got: GotKey) => ({
     AGENTX_API_KEY: got.key,
-    ...(!(env.AGENTX_GATEWAY_URL ?? "").trim() && got.gatewayUrl ? { AGENTX_GATEWAY_URL: got.gatewayUrl } : {}),
+    // Always an address with the key, also when none was saved with it: left out, the app took the one in the
+    // project's .env, which anyone can write, and sent it the key.
+    ...(!(env.AGENTX_GATEWAY_URL ?? "").trim() ? { AGENTX_GATEWAY_URL: got.gatewayUrl || DEFAULT_GATEWAY_URL } : {}),
   });
   if (saved) {
-    io.err(usingSavedKeyLine(env));
+    io.err(usingSavedKeyLine(env, saved.key, insteadOfEnvAddress(saved.gatewayUrl, env, deps.cwd)));
     return add(saved);
   }
   if (!offersKeyStep({ env, interactive: deps.interactive, home: deps.home })) return {};

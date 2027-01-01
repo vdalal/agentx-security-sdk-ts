@@ -29,7 +29,7 @@ import {
   sanitizeDetail, warnOnce, watchSource, HITL_POLL_INTERVAL_S, type GatewayConfig, type Posture,
 } from "./gateway";
 import { checkCallKey, currentCallKey, setRunStarter } from "./useKey";
-import { markWrapped, noteBlock, noteGateway, noteHold, noteReadBack, noteWrapped, observeResult, recordCall, refusePlainFunction, setSessionProvider, warnIfNotWrapped, type WatchableTool, type WatchOptions } from "./wrap";
+import { markWrapped, noteBlock, noteGateway, noteHold, noteHoldApproved, noteReadBack, noteWrapped, observeResult, recordCall, refusePlainFunction, setSessionProvider, warnIfNotWrapped, type WatchableTool, type WatchOptions } from "./wrap";
 import { appendBlankNote, appendUnconfirmed, callRowsWritten } from "./ledger";
 import { errorName, setTurnSession } from "./runs";
 import { AUDIT_COMMAND, HOLDS_COMMAND } from "./report";
@@ -815,6 +815,7 @@ async function onHold(c: CallContext, body: Record<string, any>): Promise<unknow
       const status = got.body && typeof got.body === "object" ? (got.body as Record<string, unknown>).status : undefined;
       if (status === "APPROVED") {
         out("\n✅ [AgentX SDK] The held call was approved.");
+        noteHoldApproved();
         return runAllowed(c);
       }
       if (status === "DENIED") {
